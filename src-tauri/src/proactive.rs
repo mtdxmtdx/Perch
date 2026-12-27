@@ -111,6 +111,18 @@ pub struct Intent {
     glance: Option<Glance>,
 }
 
+impl Intent {
+    /// 记忆检索可能使用独立的向量服务。看屏时只查询通用偏好，不把画面转述、
+    /// 进程名或窗口标题发给它；普通提醒仍用原来的触发原因。
+    fn memory_query(&self) -> &str {
+        if self.glance.is_some() {
+            "用户最近在做的事、兴趣和工作偏好"
+        } else {
+            &self.reason
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Glance {
     kind: GlanceKind,
@@ -684,7 +696,7 @@ impl ScreenGlance {
         if !glance_caps_allow(
             state.glances_today,
             p.vision_daily_cap.max(1),
-            state.last_success.map(|t| now.duration_since(t).as_secs()),
+            state.last_request.map(|t| now.duration_since(t).as_secs()),
             p.vision_min_interval_minutes.max(1) * 60,
         ) {
             return None;
@@ -1025,12 +1037,7 @@ async fn speak_intent(app: &AppHandle, intent: &Intent) {
         None
     };
     let image = glance.as_ref().and_then(|ready| ready.png.as_deref());
-    let title_note = title_material_for_prompt(&awareness, intent.glance.as_ref());
-    let outcome = compose(app, &intent, use_model, title_note.as_deref(), image).await;
-    // 目标失效与模型决定静默不同。前者不计数、不消耗冷却，也不写入缩略图。
-    if glance.is_some() && !matches!(outcome, Composition::Cancelled) {
-        record_glance(app);
-    }
+    let outcome = compose(app, &intent, use_model, image).await;
     match outcome {
         Composition::Cancelled => {}
         Composition::Silent => {
@@ -1084,6 +1091,25 @@ fn still_allowed(app: &AppHandle, target: &WindowInfo) -> bool {
     true
 }
 
+/// 图片发出就占用一次看屏额度，和模型能否返回、是否开口无关。
+/// 视觉转述后的纯文字请求只复核目标，不重复计数。
+async fn send_glance_request(
+    has_image: bool,
+    is_current: impl Fn() -> bool,
+    count_image: impl FnOnce(),
+    request: impl std::future::Future<Output = Result<String, String>>,
+) -> Result<Option<String>, String> {
+    if !is_current() {
+        return Ok(None);
+    }
+    if has_image {
+        count_image();
+    }
+    let reply = request.await?;
+    // 等待模型时可能切换窗口或撤回授权。过期的转述不得进入后续检索或写话。
+    Ok(is_current().then_some(reply))
+}
+
 async fn prepare_screen_glance(
     app: &AppHandle,
     intent: &mut Intent,
@@ -1128,14 +1154,21 @@ async fn prepare_screen_glance(
                 base64::engine::general_purpose::STANDARD.encode(&shot.png)
             );
             let ep = crate::llm::Endpoint::from_provider(&vision);
-            if !still_allowed(app, target) {
-                return None;
-            }
-            let Ok(text) =
-                crate::chat::describe_image_url(&ep, url, &format!("桌面「{}」窗口", shot.process)).await
-            else {
-                eprintln!("[{}] [主动看屏] 视觉转述失败", crate::logfile::stamp());
-                return None;
+            let prompt = format!("桌面「{}」窗口", shot.process);
+            let description = send_glance_request(
+                true,
+                || still_allowed(app, target),
+                || record_glance(app),
+                crate::chat::describe_image_url(&ep, url, &prompt),
+            )
+            .await;
+            let text = match description {
+                Ok(Some(text)) => text,
+                Ok(None) => return None,
+                Err(_) => {
+                    eprintln!("[{}] [主动看屏] 视觉转述失败", crate::logfile::stamp());
+                    return None;
+                }
             };
             intent.reason = format!("{}。画面转述：{text}", record);
             None
@@ -1146,9 +1179,7 @@ async fn prepare_screen_glance(
 
 fn record_glance(app: &AppHandle) {
     let mut st = GLANCE_STATE.lock().unwrap();
-    st.start_day(crate::clock::now());
-    st.glances_today += 1;
-    st.last_success = Some(Instant::now());
+    st.record_request(crate::clock::now(), Instant::now());
     let store = &app.state::<AppState>().store;
     store.set_state("proactive:screen-glance", &format!("{}:{}", st.day, st.glances_today));
 }
@@ -1157,7 +1188,7 @@ fn record_glance(app: &AppHandle) {
 struct GlanceState {
     day: String,
     glances_today: u32,
-    last_success: Option<Instant>,
+    last_request: Option<Instant>,
     last_checked: Option<(WindowId, String)>,
     last_hsv: Option<Vec<f32>>,
     // 仅驻留内存。相同进程、不同窗口也有独立的重试机会。
@@ -1170,6 +1201,12 @@ enum Retry {
 }
 
 impl GlanceState {
+    fn record_request(&mut self, time: DateTime<FixedOffset>, now: Instant) {
+        self.start_day(time);
+        self.glances_today += 1;
+        self.last_request = Some(now);
+    }
+
     fn start_day(&mut self, now: DateTime<FixedOffset>) {
         let today = now.format("%Y-%m-%d").to_string();
         if self.day != today {
@@ -1252,11 +1289,10 @@ async fn compose(
     app: &AppHandle,
     intent: &Intent,
     use_model: bool,
-    title_note: Option<&str>,
     image: Option<&[u8]>,
 ) -> Composition {
     if use_model {
-        match compose_with_model(app, intent, title_note, image).await {
+        match compose_with_model(app, intent, image).await {
             Ok(None) => return Composition::Cancelled,
             Ok(Some(t)) if is_no_speak(&t) => {
                 if !intent.important {
@@ -1268,7 +1304,7 @@ async fn compose(
             Ok(_) => {}
             Err(_) if intent.glance.is_some() => {
                 eprintln!("[{}] [主动看屏] 模型请求失败", crate::logfile::stamp());
-                return Composition::Silent;
+                return Composition::Cancelled;
             }
             Err(e) => eprintln!("[proactive] 用模型写失败，改用模板：{e}"),
         }
@@ -1279,7 +1315,6 @@ async fn compose(
 async fn compose_with_model(
     app: &AppHandle,
     intent: &Intent,
-    title_note: Option<&str>,
     image: Option<&[u8]>,
 ) -> Result<Option<String>, String> {
     use crate::llm::{self, ChatMessage, Endpoint, ImageUrl, Part};
@@ -1288,9 +1323,14 @@ async fn compose_with_model(
     let cfg = state.config.lock().unwrap().clone();
     let persona = cfg.active_persona();
     let provider = cfg.aux_provider(&persona).ok_or("没有可用的模型")?;
+    if let Some(glance) = &intent.glance {
+        if (image.is_some() && !provider.supports_vision) || !still_allowed(app, &glance.target) {
+            return Ok(None);
+        }
+    }
     let recall = memory::Recall::from_config(&cfg);
     let memory = memory::prompt_block(
-        &memory::recall(&state.store, recall.as_ref(), &intent.reason).await,
+        &memory::recall(&state.store, recall.as_ref(), intent.memory_query()).await,
     )
     .unwrap_or_default();
     let recent: Vec<String> = state
@@ -1323,6 +1363,9 @@ async fn compose_with_model(
     } else {
         String::new()
     };
+    // 检索可能耗时，使用当前的标题上传开关。
+    let awareness = state.config.lock().unwrap().awareness.clone();
+    let title_note = title_material_for_prompt(&awareness, intent.glance.as_ref());
     let title_line = title_note.map(|s| format!("\n{s}")).unwrap_or_default();
     let user_text = format!(
         "现在是 {}。开口的原因：{}{title_line}{relation}\n\n最近的对话：\n{}",
@@ -1334,7 +1377,7 @@ async fn compose_with_model(
             recent.join("\n")
         }
     );
-    let messages = if let Some(png) = image.filter(|_| provider.supports_vision) {
+    let messages = if let Some(png) = image {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD.encode(png);
         let url = format!("data:image/png;base64,{b64}");
@@ -1357,13 +1400,20 @@ async fn compose_with_model(
         ]
     };
     let endpoint = Endpoint::from_provider(provider);
-    if let Some(glance) = &intent.glance {
-        if (image.is_some() && !provider.supports_vision) || !still_allowed(app, &glance.target) {
-            return Ok(None);
+    let request = llm::chat_once(&endpoint, &messages, Some(0.8));
+    let reply = match &intent.glance {
+        Some(glance) => {
+            send_glance_request(
+                image.is_some(),
+                || still_allowed(app, &glance.target),
+                || record_glance(app),
+                request,
+            )
+            .await?
         }
-    }
-    let text = llm::chat_once(&endpoint, &messages, Some(0.8)).await?;
-    Ok(Some(clean_line(&text)))
+        None => Some(request.await?),
+    };
+    Ok(reply.map(|text| clean_line(&text)))
 }
 
 /// 模型写的话收拾一下：去掉首尾引号、换行合并，太长截断
@@ -1927,11 +1977,114 @@ mod tests {
         assert_eq!(intent.trigger, "screen-glance");
         assert!(!intent.important);
         assert_eq!(intent.glance.unwrap().kind, GlanceKind::Rule);
-        st.last_success = Some(now);
-        st.glances_today = 1;
+        st.record_request(c.now, now);
         assert!(g.decide(&c, &mut st, now).is_none(), "min interval");
         st.glances_today = 30;
         assert!(g.decide(&c, &mut st, now + Duration::from_secs(601)).is_none(), "daily cap");
+    }
+
+    #[test]
+    fn screen_description_is_not_a_memory_query() {
+        let mut intent = Intent {
+            trigger: "screen-glance",
+            important: false,
+            reason: "看了「demo」的窗口。画面转述：私密文档".into(),
+            fallback: String::new(),
+            glance: Some(Glance {
+                kind: GlanceKind::Rule,
+                target: WindowInfo::new(1, 2, "demo".into(), "私密标题".into()),
+            }),
+        };
+        let query = intent.memory_query();
+        assert!(!query.is_empty());
+        for private in ["demo", "私密文档", "私密标题"] {
+            assert!(!query.contains(private));
+        }
+        intent.glance = None;
+        intent.trigger = "sedentary";
+        intent.reason = "提醒用户站起来走一走".into();
+        assert_eq!(intent.memory_query(), intent.reason);
+    }
+
+    #[tokio::test]
+    async fn vision_error_consumes_one_request_and_blocks_the_next_poll() {
+        let params = AwarenessParams {
+            vision_daily_cap: 1,
+            vision_min_interval_minutes: 10,
+            vision_process_rules: vec![crate::config::VisionProcessRule {
+                process: "code".into(),
+                title_keyword: None,
+            }],
+            ..Default::default()
+        };
+        let mut trigger = ScreenGlance::new(&params);
+        let mut context = ctx(10, 0, 5, Some(100));
+        context.foreground = Some(WindowInfo::new(1, 2, "code".into(), "main.rs".into()));
+        let mut state = GlanceState::default();
+        let now = Instant::now();
+        assert!(trigger.decide(&context, &mut state, now).is_some());
+        let result = send_glance_request(
+            true,
+            || true,
+            || state.record_request(context.now, now),
+            async { Err("HTTP 503".into()) },
+        )
+        .await;
+        assert_eq!(result, Err("HTTP 503".into()));
+        assert_eq!(state.glances_today, 1);
+        assert!(state.failures.is_empty(), "服务报错不是窗口截图失败");
+        assert!(trigger.decide(&context, &mut state, now + POLL_EVERY).is_none());
+        let after_interval = now + Duration::from_secs(600);
+        assert!(trigger.decide(&context, &mut state, after_interval).is_none(), "每日上限");
+        trigger.params.vision_daily_cap = 2;
+        assert!(trigger.decide(&context, &mut state, now + POLL_EVERY).is_none(), "看屏间隔");
+        assert!(trigger.decide(&context, &mut state, after_interval).is_some());
+    }
+
+    #[tokio::test]
+    async fn invalid_target_cancels_before_send_or_discards_the_reply() {
+        use std::cell::Cell;
+        let current = Cell::new(false);
+        let mut sent = 0;
+        let skipped = send_glance_request(
+            true,
+            || current.get(),
+            || sent += 1,
+            async { panic!("目标已失效，不应请求模型") },
+        )
+        .await;
+        assert_eq!(skipped, Ok(None));
+        assert_eq!(sent, 0);
+
+        current.set(true);
+        let stale = send_glance_request(
+            true,
+            || current.get(),
+            || sent += 1,
+            async {
+                current.set(false);
+                Ok("失效的画面转述".into())
+            },
+        )
+        .await;
+        assert_eq!(stale, Ok(None));
+        assert_eq!(sent, 1, "图片已发出，丢弃返回值不退还次数");
+    }
+
+    #[tokio::test]
+    async fn text_followup_does_not_charge_for_the_same_image_twice() {
+        let mut sent = 0;
+        for (has_image, reply) in [(true, "有效的画面转述"), (false, "NO_SPEAK")] {
+            let result = send_glance_request(
+                has_image,
+                || true,
+                || sent += 1,
+                async { Ok(reply.into()) },
+            )
+            .await;
+            assert_eq!(result, Ok(Some(reply.into())));
+        }
+        assert_eq!(sent, 1);
     }
 
     #[test]
@@ -1957,7 +2110,7 @@ mod tests {
         }
         assert_eq!(tries, [0, 300]);
         assert_eq!(state.glances_today, 0);
-        assert!(state.last_success.is_none());
+        assert!(state.last_request.is_none());
         for (hwnd, pid) in [(5, 11), (4, 12)] {
             ctx.foreground = Some(WindowInfo::new(hwnd, pid, "code".into(), "main.rs".into()));
             assert!(trigger.decide(&ctx, &mut state, start).is_some());
@@ -1987,7 +2140,7 @@ mod tests {
         assert_eq!(glance.kind, GlanceKind::ChangeCheck);
         assert!(!state.accept(&glance, &grid));
         assert!(trigger.decide(&c, &mut state, now + GLANCE_RETRY).is_none());
-        assert!(state.last_success.is_none());
+        assert!(state.last_request.is_none());
         assert_eq!(state.glances_today, 0);
         c.foreground.as_mut().unwrap().title = "新标签".into();
         assert!(trigger.decide(&c, &mut state, now).is_some());
