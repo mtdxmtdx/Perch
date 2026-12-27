@@ -1,6 +1,8 @@
 //! 对话流程：处理附件 → 拼上下文 → 流式回复 → 后台维护（滚动总结、长期记忆）。
 //! 通过 "chat-event" 事件把过程广播给气泡窗口和聊天窗口。
 
+use crate::awareness::capture::{self, CaptureFailure, Request, Scope};
+use crate::awareness::gate::WindowInfo;
 use crate::config::{Config, Persona};
 use crate::files::{self, AttachmentIn};
 use crate::llm::{self, ChatMessage, Endpoint, ImageUrl, Part};
@@ -304,6 +306,15 @@ pub fn approve(app: &AppHandle, id: u64, decision: Decision) {
     }
 }
 
+/// 仅保存在当前工具轮次中，发送前仍需验证目标和授权。
+struct PendingScreen {
+    request: Request,
+    target: WindowInfo,
+    shot: capture::Shot,
+    report_id: String,
+    call: Option<String>,
+}
+
 /// 一轮对话里的工具执行状态
 struct Turn<'a> {
     app: &'a AppHandle,
@@ -320,7 +331,7 @@ struct Turn<'a> {
     /// 本轮是否已调用过 see_screen
     see_screen_used: bool,
     /// 对话模型支持图片时，工具结果后补一条带图的 user 消息（data URL）
-    pending_see_image: Option<(String /*process*/, String /*data url*/, String /*record text*/)>,
+    pending_see_image: Option<PendingScreen>,
     chat_supports_vision: bool,
 }
 
@@ -450,34 +461,72 @@ impl Turn<'_> {
             return e;
         }
         self.see_screen_used = true;
-        let scope = crate::awareness::Scope::parse(args.get("scope").and_then(Value::as_str));
-        crate::awareness::set_seeing(true);
-        refresh_seeing_ui(self.app);
-        let cfg = self.cfg.awareness.clone();
-        let captured = tokio::task::spawn_blocking(move || crate::awareness::capture(scope, &cfg)).await;
-        crate::awareness::set_seeing(false);
-        refresh_seeing_ui(self.app);
-        let shot = match captured {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                self.report(rid, title, "error", Some(e.clone()));
-                return e;
-            }
-            Err(e) => {
-                let e = format!("看屏任务失败：{e}");
-                self.report(rid, title, "error", Some(e.clone()));
-                return e;
+        let request = Request::Manual(Scope::parse(args.get("scope").and_then(Value::as_str)));
+        let target = match capture::resolve_target(request) {
+            Ok(target) => target,
+            Err(reason) => {
+                let error = CaptureFailure::denied(reason, None);
+                error.log(request, None, 0);
+                let message = error.user_message();
+                self.report(rid, title, "error", Some(message.clone()));
+                return message;
             }
         };
-        let thumb_file = match files::save_image(&shot.thumb_png, "png") {
-            Ok(f) => f,
-            Err(e) => {
-                self.report(rid, title, "error", Some(e.clone()));
-                return format!("保存缩略图失败：{e}");
+        let shot = match capture::capture(self.app, request, &target, &self.cfg.awareness).await {
+            Ok(shot) => shot,
+            Err(error) => {
+                error.log(request, Some(&target), 0);
+                let message = error.user_message();
+                self.report(rid, title, "error", Some(message.clone()));
+                return message;
             }
         };
+        crate::proactive::manual_capture_succeeded(target.id);
+        let screen =
+            PendingScreen { target, request, shot, report_id: rid.into(), call: self.current_call.clone() };
+        if self.chat_supports_vision {
+            // 同一轮的其它工具可能等待用户确认，等它们结束后再复核和保存。
+            self.pending_see_image = Some(screen);
+            return "截图见下一条，请根据画面回答用户。".into();
+        }
+        let Some(vision) = self.cfg.provider(self.cfg.roles.vision.as_deref()).filter(|p| p.supports_vision)
+        else {
+            let message = "没有可用的看图模型，无法理解截图".to_string();
+            self.report(rid, title, "error", Some(message.clone()));
+            return message;
+        };
+        let ep = Endpoint::from_provider(vision);
+        let (url, record) = match self.finish_screen(&screen) {
+            Ok(result) => result,
+            Err(message) => return message,
+        };
+        let prompt = format!("这是用户「{}」窗口的截图", screen.shot.process);
+        match describe_image_url(&ep, url, &prompt).await {
+            Ok(text) => format!("{record}。画面转述：{text}"),
+            Err(e) => format!("{record}。视觉转述失败：{e}"),
+        }
+    }
+
+    fn finish_screen(&mut self, screen: &PendingScreen) -> Result<(String, String), String> {
+        use base64::Engine;
+        let shot = &screen.shot;
+        let rid = &screen.report_id;
+        self.current_call = screen.call.clone();
+        let url =
+            format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&shot.png));
+        if let Err(error) = capture::verify_current(self.app, screen.request, &screen.target) {
+            error.log(screen.request, Some(&screen.target), 0);
+            let message = error.user_message();
+            self.report(rid, "看屏", "error", Some(message.clone()));
+            return Err(message);
+        }
+        let thumb_file = files::save_image(&shot.thumb_png, "png").map_err(|error| {
+            let message = format!("保存缩略图失败：{error}");
+            self.report(rid, "看屏", "error", Some(message.clone()));
+            message
+        })?;
         let record = format!("看了「{}」的窗口（{}×{}）", shot.process, shot.width, shot.height);
-        self.report(rid, title, "ok", Some(record.clone()));
+        self.report(rid, "看屏", "ok", Some(record.clone()));
         self.images.push(AttachmentMeta {
             kind: "image".into(),
             name: format!("看屏 · {}", shot.process),
@@ -486,39 +535,8 @@ impl Turn<'_> {
             note: Some(record.clone()),
             call: None,
         });
-
-        if self.chat_supports_vision {
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.png);
-            let url = format!("data:image/png;base64,{b64}");
-            self.pending_see_image = Some((shot.process.clone(), url, record.clone()));
-            format!(
-                "截图见下一条（程序：{}，{}×{}）。请根据画面回答用户。",
-                shot.process, shot.width, shot.height
-            )
-        } else if let Some(vision) = self
-            .cfg
-            .provider(self.cfg.roles.vision.as_deref())
-            .filter(|p| p.supports_vision)
-        {
-            use base64::Engine;
-            let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&shot.png));
-            let ep = Endpoint::from_provider(vision);
-            let described = describe_image_url(&ep, url, &format!("这是用户「{}」窗口的截图", shot.process)).await;
-            match described {
-                Ok(text) => format!("{record}。画面转述：{text}"),
-                Err(e) => format!("{record}。视觉转述失败：{e}"),
-            }
-        } else {
-            "没有可用的看图模型，无法理解截图".into()
-        }
+        Ok((url, record))
     }
-}
-
-fn refresh_seeing_ui(app: &AppHandle) {
-    let on = crate::awareness::is_seeing();
-    let _ = app.emit("seeing-screen", on);
-    crate::tray::refresh_tooltip(app, on);
 }
 
 /// 回复里声称完成了文件操作的说法
@@ -777,6 +795,7 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
 
         set_speech(&app, Some("think"), None);
         messages.push(ChatMessage::assistant_tool_calls(&out.content, out.tool_calls.clone()).with_reasoning(&out.reasoning_content));
+        let mut screen_result = None;
         for call in &out.tool_calls {
             let result = if cancel.load(Ordering::SeqCst) {
                 "用户停止了本轮对话".to_string()
@@ -786,17 +805,30 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
                 calls_used += 1;
                 turn.run(call).await
             };
+            if turn.pending_see_image.is_some() && screen_result.is_none() {
+                screen_result = Some(messages.len());
+            }
             messages.push(ChatMessage::tool_result(&call.id, result));
         }
-        if let Some((proc, url, _record)) = turn.pending_see_image.take() {
-            // OpenAI 兼容接口的 tool 消息不能带图：紧跟一条 user 消息附图
-            messages.push(ChatMessage::parts(
-                "user",
-                vec![
-                    Part::Text { text: format!("（系统）下面是 see_screen 截到的「{proc}」窗口画面，请据此回答用户。") },
-                    Part::ImageUrl { image_url: ImageUrl { url } },
-                ],
-            ));
+        if let (Some(index), Some(screen)) = (screen_result, turn.pending_see_image.take()) {
+            match turn.finish_screen(&screen) {
+                Err(message) => messages[index].content = Some(llm::Content::Text(message)),
+                Ok((url, _)) => {
+                    let proc = screen.shot.process;
+                    // OpenAI 兼容接口的 tool 消息不能带图：紧跟一条 user 消息附图。
+                    messages.push(ChatMessage::parts(
+                        "user",
+                        vec![
+                            Part::Text {
+                                text: format!(
+                                    "（系统）下面是 see_screen 截到的「{proc}」窗口画面，请据此回答用户。"
+                                ),
+                            },
+                            Part::ImageUrl { image_url: ImageUrl { url } },
+                        ],
+                    ));
+                }
+            }
         }
         if calls_used >= max_calls {
             // 下一次不再提供工具，逼模型给出回答

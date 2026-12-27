@@ -12,12 +12,15 @@
 //! - 关掉桌面状态后，全屏自动隐藏仍什么都不说（`pet_hidden`）；
 //! - 专注时闲聊不说，只说重要的和鼓励；工作模式、免打扰时段、冷却期内只说重要的。
 
-use crate::config::ProactiveParams;
+use crate::awareness::capture::{self, CaptureFailure, Request};
+use crate::awareness::gate::{self, WindowId, WindowInfo};
+use crate::config::{AwarenessParams, ProactiveParams};
 use crate::AppState;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, NaiveDate, NaiveTime, Timelike};
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 /// 触发器判断时能看到的情况
 #[derive(Clone, Debug)]
@@ -43,10 +46,8 @@ pub struct Context {
     pub silent: Option<SilentReason>,
     /// 多久不在电脑前：在看时为 0，否则等于 user_idle_secs
     pub away_secs: u64,
-    /// 前台进程名（不带 .exe）；主动看屏/标题素材用
-    pub fg_process: Option<String>,
-    /// 前台窗口标题（本地用；上传受 include_title + 门禁约束）
-    pub fg_title: Option<String>,
+    /// 由同一次前台采样得到；不得回退到上个应用。
+    foreground: Option<WindowInfo>,
 }
 
 /// 桌面上在干什么（按前台程序与廉价信号判断）
@@ -107,7 +108,13 @@ pub struct Intent {
     /// 不用模型、或模型失败时直接说的话
     pub fallback: String,
     /// screen-glance：规则命中直接看；变化检测需再打分
-    pub glance_kind: Option<GlanceKind>,
+    glance: Option<Glance>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Glance {
+    kind: GlanceKind,
+    target: WindowInfo,
 }
 
 /// 主动看屏意图子类
@@ -219,7 +226,7 @@ impl ProactiveTrigger for LongNoChat {
             return Some(Intent {
                 trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
                 reason: format!("用户已经 {} 分钟没和你说话了，但一直在用电脑。找个轻松的话题打个招呼", minutes(since)),
                 fallback: "在忙什么呀？要不要歇一会儿，陪我聊两句～".into(),
             });
@@ -261,7 +268,7 @@ impl ProactiveTrigger for DailyAt {
         Some(Intent {
             trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
             reason: format!("到了用户设的 {at} 的提醒：{}。提醒用户这件事", if label.is_empty() { "（没写内容）" } else { label }),
             fallback: if label.is_empty() { format!("到 {at} 啦～") } else { format!("提醒你：{label}") },
         })
@@ -305,7 +312,7 @@ impl ProactiveTrigger for Sedentary {
         Some(Intent {
             trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
             reason: format!("用户已经连续用了 {m} 分钟电脑，中间没怎么休息。提醒用户起来活动、喝水、看看远处"),
             fallback: format!("已经连续坐了 {m} 分钟啦，起来活动一下、喝口水吧～"),
         })
@@ -365,7 +372,7 @@ impl ProactiveTrigger for Bedtime {
         Some(Intent {
             trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
             reason: format!("已经 {now} 了，过了用户设的睡觉时间（{}），用户还在用电脑。温柔地催用户早点休息（这是今晚第 {} 次提醒）", self.at.format("%H:%M"), self.count),
             fallback: format!("已经 {now} 啦，早点休息吧～"),
         })
@@ -408,7 +415,7 @@ impl ProactiveTrigger for AgentFollowUp {
         Some(Intent {
             trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
             reason: format!("{}{place}在等用户授权，已经等了 {waited} 分钟，用户还没去处理。提醒用户去看看", s.agent),
             fallback: format!("{} 还在等你授权哦，记得去看看～", s.agent),
         })
@@ -458,7 +465,7 @@ impl ProactiveTrigger for Encourage {
         Some(Intent {
             trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
             reason: format!(
                 "用户已经专注写代码（或者和 AI 编程助手一起干活）{m} 分钟了。说一句简短真诚的鼓励或打气；\
 不要劝休息（休息另有提醒），不要提问打断思路"
@@ -521,7 +528,7 @@ impl ProactiveTrigger for WelcomeBack {
             return Some(Intent {
                 trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
                 reason: "早上，今天第一次见到用户。道声早安，可以顺口关心一句今天的安排或者睡得好不好".into(),
                 fallback: "早上好呀～今天也一起加油吧！".into(),
             });
@@ -531,7 +538,7 @@ impl ProactiveTrigger for WelcomeBack {
         Some(Intent {
             trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
             reason: format!("用户离开电脑大约 {gone}，刚回来。欢迎用户回来，简短自然"),
             fallback: "欢迎回来～".into(),
         })
@@ -644,7 +651,7 @@ impl ProactiveTrigger for SpecialDay {
         Some(Intent {
             trigger: self.id(),
                 important: self.important(),
-                glance_kind: None,
+                glance: None,
             reason: format!("{}。向用户送上一两句应景的祝福或问候", what.join("；")),
             fallback,
         })
@@ -660,25 +667,67 @@ impl ProactiveTrigger for SpecialDay {
 
 // ---------- 主动看屏 screen-glance（闲聊） ----------
 
-/// 一次没看成（门禁、截图失败、变化不显著）后，至少隔这么久再试
-const GLANCE_RETRY_SECS: u64 = 5 * 60;
+const GLANCE_RETRY: Duration = Duration::from_secs(5 * 60);
 
-/// 主动看屏：规则命中或画面显著变化时，在写话阶段截一帧当素材
 pub struct ScreenGlance {
-    pub min_interval_secs: u64,
-    pub daily_cap: u32,
-    pub rules: Vec<crate::config::VisionProcessRule>,
-    pub on_change: bool,
+    params: AwarenessParams,
 }
 
 impl ScreenGlance {
-    pub fn new(a: &crate::config::AwarenessParams) -> Self {
-        Self {
-            min_interval_secs: a.vision_min_interval_minutes.max(1) * 60,
-            daily_cap: a.vision_daily_cap.max(1),
-            rules: a.vision_process_rules.clone(),
-            on_change: a.vision_on_significant_change,
+    pub fn new(params: &AwarenessParams) -> Self {
+        Self { params: params.clone() }
+    }
+
+    fn decide(&self, ctx: &Context, state: &mut GlanceState, now: Instant) -> Option<Intent> {
+        let p = &self.params;
+        state.start_day(ctx.now);
+        if !glance_caps_allow(
+            state.glances_today,
+            p.vision_daily_cap.max(1),
+            state.last_success.map(|t| now.duration_since(t).as_secs()),
+            p.vision_min_interval_minutes.max(1) * 60,
+        ) {
+            return None;
         }
+        let target = ctx.foreground.as_ref()?;
+        if let Err(reason) = gate::gate(target, p) {
+            CaptureFailure::denied(reason, Some(target)).log(Request::Proactive, Some(target), 0);
+            return None;
+        }
+        if !state.can_try(target.id, now) {
+            return None;
+        }
+        let proc = &target.process;
+        let (kind, reason, fallback) = if glance_rule_hit(&p.vision_process_rules, proc, &target.title) {
+            (
+                GlanceKind::Rule,
+                format!("看了一眼用户正在用的「{proc}」窗口，根据画面内容打招呼或接一句；不要复述隐私内容"),
+                "你在忙什么呀～",
+            )
+        } else if p.vision_on_significant_change {
+            // 启动后的首个有效窗口只用作起点。不能把失败的尝试记成已检查，否则无法重试。
+            let Some((id, title)) = &state.last_checked else {
+                state.remember(target);
+                return None;
+            };
+            if *id == target.id && *title == target.title {
+                return None;
+            }
+            (
+                GlanceKind::ChangeCheck,
+                format!("用户刚切到「{proc}」，看一眼画面有没有值得接一句的变化；不要复述隐私内容"),
+                "换了个窗口呀～",
+            )
+        } else {
+            return None;
+        };
+        Some(Intent {
+            trigger: self.id(),
+            important: false,
+            glance: Some(Glance { kind, target: target.clone() }),
+            reason,
+            fallback: fallback.into(),
+        })
     }
 }
 
@@ -686,65 +735,13 @@ impl ProactiveTrigger for ScreenGlance {
     fn id(&self) -> &'static str {
         "screen-glance"
     }
+
     fn poll(&mut self, ctx: &Context) -> Option<Intent> {
-        let today = ctx.now.format("%Y-%m-%d").to_string();
-        {
-            let mut st = GLANCE_STATE.lock().unwrap();
-            if st.day != today {
-                st.day = today.clone();
-                st.glances_today = 0;
-            }
-        }
-        let mut st = GLANCE_STATE.lock().unwrap();
-        if !glance_caps_allow(
-            st.glances_today,
-            self.daily_cap,
-            st.last_success.map(|t| t.elapsed().as_secs()),
-            self.min_interval_secs,
-        ) {
-            return None;
-        }
-        let proc = ctx.fg_process.clone().unwrap_or_default();
-        let title = ctx.fg_title.clone().unwrap_or_default();
-        if proc.is_empty() {
-            return None;
-        }
-        // 上次尝试（被门禁拦、截图失败、变化不显著）后至少隔 5 分钟再试，免得每 30 秒闪一次「正在看屏」
-        let retry_ok = st.last_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(GLANCE_RETRY_SECS));
-        if !retry_ok {
-            return None;
-        }
-        if glance_rule_hit(&self.rules, &proc, &title) {
-            return Some(Intent {
-                trigger: self.id(),
-                important: false,
-                glance_kind: Some(GlanceKind::Rule),
-                reason: format!(
-                    "看了一眼用户正在用的「{proc}」窗口，根据画面内容打招呼或接一句；不要复述隐私内容"
-                ),
-                fallback: "你在忙什么呀～".into(),
-            });
-        }
-        if self.on_change {
-            // 启动后还没看过前台窗口：先记下来当起点，不算「刚切过来」（不然每次启动都会看一次屏）
-            if st.last_proc.is_empty() {
-                st.last_proc = proc;
-                st.last_title = title;
-                return None;
-            }
-            let changed = proc != st.last_proc || title != st.last_title;
-            if changed {
-                return Some(Intent {
-                    trigger: self.id(),
-                    important: false,
-                    glance_kind: Some(GlanceKind::ChangeCheck),
-                    reason: format!("用户刚切到「{proc}」，看一眼画面有没有值得接一句的变化；不要复述隐私内容"),
-                    fallback: "换了个窗口呀～".into(),
-                });
-            }
-        }
-        None
+        let mut state = GLANCE_STATE.lock().unwrap();
+        state.failures.retain(|id, _| capture::window_still_exists(*id));
+        self.decide(ctx, &mut state, Instant::now())
     }
+
     fn saved(&self) -> Option<String> {
         let st = GLANCE_STATE.lock().unwrap();
         Some(format!("{}:{}", st.day, st.glances_today))
@@ -768,10 +765,7 @@ pub fn glance_caps_allow(
     if glances_today >= daily_cap {
         return false;
     }
-    match secs_since_last {
-        Some(s) if s < min_interval_secs => false,
-        _ => true,
-    }
+    secs_since_last.is_none_or(|seconds| seconds >= min_interval_secs)
 }
 
 /// 规则是否命中（进程名小写比对；标题关键字本地包含）
@@ -902,7 +896,7 @@ fn tick(app: &AppHandle) -> Option<Intent> {
         }
         rt.params = Some(key);
     }
-    let ctx = context(app, &p);
+    let ctx = context(app, &p, &a);
     if rt.last_mode != Some(ctx.mode) {
         eprintln!(
             "[proactive] 桌面状态：{:?}{:?}（前台 {}）",
@@ -930,7 +924,7 @@ fn tick(app: &AppHandle) -> Option<Intent> {
 }
 
 /// 收集当前情况
-pub fn context(app: &AppHandle, p: &ProactiveParams) -> Context {
+fn context(app: &AppHandle, p: &ProactiveParams, a: &AwarenessParams) -> Context {
     let state = app.state::<AppState>();
     let (pet_hidden, user_hidden, work_mode, bubble, fullscreen) = {
         let s = state.shared.lock().unwrap();
@@ -943,7 +937,18 @@ pub fn context(app: &AppHandle, p: &ProactiveParams) -> Context {
     let sessions = crate::agents::sessions(app);
     let agents_waiting = sessions.iter().filter(|s| s.status == Status::Attention).map(|s| s.agent_name).collect();
     let agents_busy = sessions.iter().any(|s| matches!(s.status, Status::Thinking | Status::Working));
-    let fg = crate::pet::win::foreground_process();
+    let foreground = if a.proactive_vision && a.vision_authorized {
+        match capture::resolve_target(Request::Proactive) {
+            Ok(w) => Some(w),
+            Err(reason) => {
+                CaptureFailure::denied(reason, None).log(Request::Proactive, None, 0);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let fg = foreground.as_ref().map(|w| w.process.clone()).or_else(crate::pet::win::foreground_process);
     let idle = user_idle_secs();
     let (watching, in_call) = if p.desktop_modes {
         let s = crate::awareness::signals(fg.as_deref(), idle, p.watching_idle_secs, p.watching_hold_secs);
@@ -954,7 +959,6 @@ pub fn context(app: &AppHandle, p: &ProactiveParams) -> Context {
     let (mode, silent) = desktop_mode(p, fullscreen, fg.as_deref(), agents_busy, in_call, watching);
     // 在看（含全屏看视频）都算在电脑前：看完一部电影碰鼠标不算「离开归来」
     let away_secs = if watching { 0 } else { idle };
-    let (fg_process, fg_title) = fg_window_info();
     Context {
         now,
         user_idle_secs: idle,
@@ -967,27 +971,7 @@ pub fn context(app: &AppHandle, p: &ProactiveParams) -> Context {
         mode,
         silent,
         away_secs,
-        fg_process,
-        fg_title,
-    }
-}
-
-fn fg_window_info() -> (Option<String>, Option<String>) {
-    #[cfg(windows)]
-    {
-        match crate::awareness::capture::resolve_target() {
-            Ok(w) => (Some(w.process), Some(w.title)),
-            Err(_) => (crate::pet::win::foreground_process(), None),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let t = crate::awareness::target_record();
-        if t.hwnd != 0 {
-            (Some(t.process), None)
-        } else {
-            (None, None)
-        }
+        foreground,
     }
 }
 
@@ -1032,44 +1016,43 @@ async fn speak_intent(app: &AppHandle, intent: &Intent) {
         (cfg.proactive.use_model, cfg.awareness.clone())
     };
     let mut intent = intent.clone();
-    let mut atts: Vec<crate::store::AttachmentMeta> = Vec::new();
-    // 辅助模型能看图时，截图直接附在写话请求里（只在内存里）
-    let mut image: Option<Vec<u8>> = None;
-
-    if intent.trigger == "screen-glance" {
-        match prepare_screen_glance(app, &mut intent, &awareness).await {
-            GlanceOutcome::Abort => {
-                eprintln!("[proactive] screen-glance 放弃（门禁/不显著/不可用），不占冷却");
-                return;
-            }
-            GlanceOutcome::Ready { thumb_file, process, record, png } => {
-                image = png;
+    let glance = if intent.glance.is_some() {
+        let Some(ready) = prepare_screen_glance(app, &mut intent, &awareness).await else {
+            return;
+        };
+        Some(ready)
+    } else {
+        None
+    };
+    let image = glance.as_ref().and_then(|ready| ready.png.as_deref());
+    let title_note = title_material_for_prompt(&awareness, intent.glance.as_ref());
+    let outcome = compose(app, &intent, use_model, title_note.as_deref(), image).await;
+    // 目标失效与模型决定静默不同。前者不计数、不消耗冷却，也不写入缩略图。
+    if glance.is_some() && !matches!(outcome, Composition::Cancelled) {
+        record_glance(app);
+    }
+    match outcome {
+        Composition::Cancelled => {}
+        Composition::Silent => {
+            mark_spoken();
+            eprintln!("[proactive] 本轮静默（{}），进入冷却", intent.trigger);
+        }
+        Composition::Speak(text) => {
+            let mut atts = Vec::new();
+            if let Some(ready) = glance {
+                let Ok(file) = crate::files::save_image(&ready.thumb_png, "png") else {
+                    eprintln!("[{}] [主动看屏] 保存缩略图失败", crate::logfile::stamp());
+                    return;
+                };
                 atts.push(crate::store::AttachmentMeta {
                     kind: "image".into(),
-                    name: format!("看屏 · {process}"),
-                    file: Some(thumb_file),
-                    desc: Some(record.clone()),
-                    note: Some(record),
+                    name: format!("看屏 · {}", ready.process),
+                    file: Some(file),
+                    desc: Some(ready.record.clone()),
+                    note: Some(ready.record),
                     call: None,
                 });
             }
-        }
-    }
-
-    let title_note = title_material_for_prompt(&awareness);
-
-    match compose(app, &intent, use_model, title_note.as_deref(), image.as_deref()).await {
-        None => {
-            mark_spoken();
-            // 这句没说，缩略图也不留
-            for a in &atts {
-                if let Some(f) = &a.file {
-                    let _ = std::fs::remove_file(crate::files::attachments_dir().join(f));
-                }
-            }
-            eprintln!("[proactive] NO_SPEAK（{}），进入冷却", intent.trigger);
-        }
-        Some(text) => {
             mark_spoken();
             let persona = app.state::<AppState>().config.lock().unwrap().active_persona();
             if let Err(e) = crate::chat::add_assistant_message_with_atts(app, &persona.id, &text, &atts) {
@@ -1084,187 +1067,213 @@ fn mark_spoken() {
     RUNTIME.lock().unwrap().last_spoken = Some(Instant::now());
 }
 
-enum GlanceOutcome {
-    Abort,
-    Ready {
-        thumb_file: String,
-        process: String,
-        record: String,
-        /// 辅助模型能看图时的原图；否则已转述进 intent.reason
-        png: Option<Vec<u8>>,
-    },
+struct ReadyGlance {
+    thumb_png: Vec<u8>,
+    process: String,
+    record: String,
+    /// 辅助模型能看图时的原图；否则已转述进 intent.reason。
+    png: Option<Vec<u8>>,
 }
 
-/// 写话阶段截屏：门禁 + 可选变化打分；成功则带缩略图
+/// 从触发到模型发送间可能排队或等待记忆检索。复查当前授权和同一个目标，不另选窗口。
+fn still_allowed(app: &AppHandle, target: &WindowInfo) -> bool {
+    if let Err(error) = capture::verify_current(app, Request::Proactive, target) {
+        error.log(Request::Proactive, Some(target), 0);
+        return false;
+    }
+    true
+}
+
 async fn prepare_screen_glance(
     app: &AppHandle,
     intent: &mut Intent,
-    awareness: &crate::config::AwarenessParams,
-) -> GlanceOutcome {
+    awareness: &AwarenessParams,
+) -> Option<ReadyGlance> {
+    let glance = intent.glance.as_ref()?;
+    let target = &glance.target;
     if !(awareness.proactive_vision && awareness.vision_authorized) {
-        return GlanceOutcome::Abort;
+        return None;
     }
-    // 先看有没有模型能看图，没有就不截
-    let (use_model, aux_sees, vision) = {
+    let (aux_sees, vision) = {
         let state = app.state::<AppState>();
         let cfg = state.config.lock().unwrap();
-        let persona = cfg.active_persona();
-        let aux_sees = cfg.aux_provider(&persona).is_some_and(|p| p.supports_vision);
+        let aux = cfg.aux_provider(&cfg.active_persona())?;
         let vision = cfg.provider(cfg.roles.vision.as_deref()).filter(|p| p.supports_vision).cloned();
-        (cfg.proactive.use_model, aux_sees, vision)
+        if !cfg.proactive.enabled || !cfg.proactive.use_model || (!aux.supports_vision && vision.is_none()) {
+            return None;
+        }
+        (aux.supports_vision, vision)
     };
-    if !use_model || (!aux_sees && vision.is_none()) {
-        eprintln!("[proactive] 没有能看图的模型（或关了「用模型写」），放弃 screen-glance");
-        GLANCE_STATE.lock().unwrap().last_try = Some(Instant::now());
-        return GlanceOutcome::Abort;
+    let shot = match capture::capture(app, Request::Proactive, target, awareness).await {
+        Ok(shot) => shot,
+        Err(error) => {
+            let failures = GLANCE_STATE.lock().unwrap().failed(target.id, &error, Instant::now());
+            error.log(Request::Proactive, Some(target), failures);
+            return None;
+        }
+    };
+    if !GLANCE_STATE.lock().unwrap().accept(glance, &shot.hsv_grid) {
+        return None;
     }
-    let cfg = awareness.clone();
-    let kind = intent.glance_kind.unwrap_or(GlanceKind::Rule);
-    GLANCE_STATE.lock().unwrap().last_try = Some(Instant::now());
-    crate::awareness::set_seeing(true);
-    let _ = app.emit("seeing-screen", true);
-    crate::tray::refresh_tooltip(app, true);
-    let captured = tokio::task::spawn_blocking(move || crate::awareness::capture(crate::awareness::Scope::Window, &cfg)).await;
-    crate::awareness::set_seeing(false);
-    let _ = app.emit("seeing-screen", false);
-    crate::tray::refresh_tooltip(app, false);
-
-    let shot = match captured {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            eprintln!("[proactive] screen-glance 截屏失败：{e}");
-            return GlanceOutcome::Abort;
-        }
-        Err(e) => {
-            eprintln!("[proactive] screen-glance 任务失败：{e}");
-            return GlanceOutcome::Abort;
-        }
-    };
-
-    {
-        let mut st = GLANCE_STATE.lock().unwrap();
-        if kind == GlanceKind::ChangeCheck {
-            if let Some(prev) = st.last_hsv.as_ref() {
-                let score = crate::awareness::score_pair(prev, &shot.hsv_grid);
-                if !crate::awareness::is_significant(score) {
-                    eprintln!("[proactive] screen-glance 变化不显著（score={score:.2}），丢弃");
-                    return GlanceOutcome::Abort;
-                }
-            }
-        }
-        st.last_hsv = Some(shot.hsv_grid.clone());
-        match crate::awareness::capture::resolve_target() {
-            Ok(w) => {
-                st.last_proc = w.process;
-                st.last_title = w.title;
-            }
-            Err(_) => st.last_proc = shot.process.clone(),
-        }
-    }
-
-    let thumb_file = match crate::files::save_image(&shot.thumb_png, "png") {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("[proactive] 缩略图保存失败：{e}");
-            return GlanceOutcome::Abort;
-        }
-    };
     let record = format!("看了「{}」的窗口（{}×{}）", shot.process, shot.width, shot.height);
-
     let png = match vision.filter(|_| !aux_sees) {
-        // 辅助模型自己能看图：原图直接附在写话请求里
         None => {
             intent.reason = format!("{}。{}", record, intent.reason);
             Some(shot.png)
         }
-        // 否则先让视觉模型转述成文字
         Some(vision) => {
             use base64::Engine;
-            let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&shot.png));
+            let url = format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&shot.png)
+            );
             let ep = crate::llm::Endpoint::from_provider(&vision);
-            match crate::chat::describe_image_url(&ep, url, &format!("桌面「{}」窗口", shot.process)).await {
-                Ok(text) => {
-                    intent.reason = format!("{}。画面转述：{text}", record);
-                    None
-                }
-                Err(e) => {
-                    eprintln!("[proactive] 视觉转述失败：{e}");
-                    let _ = std::fs::remove_file(crate::files::attachments_dir().join(&thumb_file));
-                    return GlanceOutcome::Abort;
-                }
+            if !still_allowed(app, target) {
+                return None;
             }
+            let Ok(text) =
+                crate::chat::describe_image_url(&ep, url, &format!("桌面「{}」窗口", shot.process)).await
+            else {
+                eprintln!("[{}] [主动看屏] 视觉转述失败", crate::logfile::stamp());
+                return None;
+            };
+            intent.reason = format!("{}。画面转述：{text}", record);
+            None
         }
     };
-
-    {
-        let mut st = GLANCE_STATE.lock().unwrap();
-        let today = crate::clock::now().format("%Y-%m-%d").to_string();
-        if st.day != today {
-            st.day = today;
-            st.glances_today = 0;
-        }
-        st.glances_today += 1;
-        st.last_success = Some(Instant::now());
-        let store = &app.state::<AppState>().store;
-        let _ = store.set_state("proactive:screen-glance", &format!("{}:{}", st.day, st.glances_today));
-    }
-
-    GlanceOutcome::Ready { thumb_file, process: shot.process, record, png }
+    Some(ReadyGlance { thumb_png: shot.thumb_png, process: shot.process, record, png })
 }
 
+fn record_glance(app: &AppHandle) {
+    let mut st = GLANCE_STATE.lock().unwrap();
+    st.start_day(crate::clock::now());
+    st.glances_today += 1;
+    st.last_success = Some(Instant::now());
+    let store = &app.state::<AppState>().store;
+    store.set_state("proactive:screen-glance", &format!("{}:{}", st.day, st.glances_today));
+}
+
+#[derive(Default)]
 struct GlanceState {
     day: String,
     glances_today: u32,
     last_success: Option<Instant>,
-    last_proc: String,
-    last_title: String,
+    last_checked: Option<(WindowId, String)>,
     last_hsv: Option<Vec<f32>>,
-    /// 上次尝试看屏的时间（不管成没成）
-    last_try: Option<Instant>,
+    // 仅驻留内存。相同进程、不同窗口也有独立的重试机会。
+    failures: HashMap<WindowId, Retry>,
 }
 
-static GLANCE_STATE: Mutex<GlanceState> = Mutex::new(GlanceState {
-    day: String::new(),
-    glances_today: 0,
-    last_success: None,
-    last_proc: String::new(),
-    last_title: String::new(),
-    last_hsv: None,
-    last_try: None,
-});
+enum Retry {
+    After(Instant),
+    Paused,
+}
 
-fn title_material_for_prompt(a: &crate::config::AwarenessParams) -> Option<String> {
+impl GlanceState {
+    fn start_day(&mut self, now: DateTime<FixedOffset>) {
+        let today = now.format("%Y-%m-%d").to_string();
+        if self.day != today {
+            self.day = today;
+            self.glances_today = 0;
+        }
+    }
+
+    fn can_try(&self, id: WindowId, now: Instant) -> bool {
+        match self.failures.get(&id) {
+            None => true,
+            Some(Retry::After(at)) => now >= *at,
+            Some(Retry::Paused) => false,
+        }
+    }
+
+    fn failed(&mut self, id: WindowId, error: &CaptureFailure, now: Instant) -> u8 {
+        if matches!(error, CaptureFailure::Denied { .. }) {
+            return 0;
+        }
+        use std::collections::hash_map::Entry;
+        match self.failures.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Retry::After(now + GLANCE_RETRY));
+                1
+            }
+            Entry::Occupied(mut entry) => {
+                entry.insert(Retry::Paused);
+                2
+            }
+        }
+    }
+
+    fn remember(&mut self, target: &WindowInfo) {
+        self.last_checked = Some((target.id, target.title.clone()));
+    }
+
+    fn accept(&mut self, glance: &Glance, grid: &[f32]) -> bool {
+        self.failures.remove(&glance.target.id);
+        self.remember(&glance.target);
+        if glance.kind == GlanceKind::ChangeCheck {
+            if let Some(previous) = &self.last_hsv {
+                if !crate::awareness::is_significant(crate::awareness::score_pair(previous, grid)) {
+                    return false;
+                }
+            }
+        }
+        self.last_hsv = Some(grid.to_vec());
+        true
+    }
+}
+
+static GLANCE_STATE: LazyLock<Mutex<GlanceState>> = LazyLock::new(|| Mutex::new(GlanceState::default()));
+
+pub fn manual_capture_succeeded(id: WindowId) {
+    GLANCE_STATE.lock().unwrap().failures.remove(&id);
+}
+
+fn title_material_for_prompt(a: &AwarenessParams, glance: Option<&Glance>) -> Option<String> {
     if !a.include_title {
         return None;
     }
-    let w = crate::awareness::capture::resolve_target().ok()?;
-    crate::awareness::gate(&w, a).ok()?;
+    let w = match glance {
+        Some(glance) => glance.target.clone(),
+        None => capture::resolve_target(Request::Proactive).ok()?,
+    };
+    gate::gate(&w, a).ok()?;
     let title: String = w.title.chars().take(140).collect();
     Some(format!("前台程序 {}，窗口标题：{}", w.process, title))
 }
 
-/// 念头 → 一两句话。闲聊若模型只回 NO_SPEAK 则返回 None；重要触发器回 NO_SPEAK 时改用模板。
-pub async fn compose(
+enum Composition {
+    Cancelled,
+    Silent,
+    Speak(String),
+}
+
+/// 模型要求静默仍进冷却；目标失效则直接取消，不发模板消息。
+async fn compose(
     app: &AppHandle,
     intent: &Intent,
     use_model: bool,
     title_note: Option<&str>,
     image: Option<&[u8]>,
-) -> Option<String> {
+) -> Composition {
     if use_model {
         match compose_with_model(app, intent, title_note, image).await {
-            Ok(t) if is_no_speak(&t) => {
-                if intent.important {
-                    return Some(intent.fallback.clone());
+            Ok(None) => return Composition::Cancelled,
+            Ok(Some(t)) if is_no_speak(&t) => {
+                if !intent.important {
+                    return Composition::Silent;
                 }
-                return None;
             }
-            Ok(t) if !t.is_empty() => return Some(t),
+            Ok(Some(t)) if !t.is_empty() => return Composition::Speak(t),
+            Ok(_) if intent.glance.is_some() => return Composition::Silent,
             Ok(_) => {}
+            Err(_) if intent.glance.is_some() => {
+                eprintln!("[{}] [主动看屏] 模型请求失败", crate::logfile::stamp());
+                return Composition::Silent;
+            }
             Err(e) => eprintln!("[proactive] 用模型写失败，改用模板：{e}"),
         }
     }
-    Some(intent.fallback.clone())
+    Composition::Speak(intent.fallback.clone())
 }
 
 async fn compose_with_model(
@@ -1272,7 +1281,7 @@ async fn compose_with_model(
     intent: &Intent,
     title_note: Option<&str>,
     image: Option<&[u8]>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     use crate::llm::{self, ChatMessage, Endpoint, ImageUrl, Part};
     use crate::memory;
     let state = app.state::<AppState>();
@@ -1327,7 +1336,7 @@ async fn compose_with_model(
     );
     let messages = if let Some(png) = image.filter(|_| provider.supports_vision) {
         use base64::Engine;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png);
         let url = format!("data:image/png;base64,{b64}");
         vec![
             ChatMessage::text("system", system),
@@ -1347,9 +1356,14 @@ async fn compose_with_model(
             ChatMessage::text("user", user_text),
         ]
     };
-    let text =
-        llm::chat_once(&Endpoint::from_provider(provider), &messages, Some(0.8)).await?;
-    Ok(clean_line(&text))
+    let endpoint = Endpoint::from_provider(provider);
+    if let Some(glance) = &intent.glance {
+        if (image.is_some() && !provider.supports_vision) || !still_allowed(app, &glance.target) {
+            return Ok(None);
+        }
+    }
+    let text = llm::chat_once(&endpoint, &messages, Some(0.8)).await?;
+    Ok(Some(clean_line(&text)))
 }
 
 /// 模型写的话收拾一下：去掉首尾引号、换行合并，太长截断
@@ -1429,8 +1443,7 @@ mod tests {
             mode: DesktopMode::Normal,
             silent: None,
             away_secs: idle,
-            fg_process: None,
-            fg_title: None,
+            foreground: None,
         }
     }
 
@@ -1897,77 +1910,108 @@ mod tests {
     #[test]
     fn screen_glance_is_chit_chat_and_respects_caps() {
         use crate::config::{AwarenessParams, VisionProcessRule};
-        let mut a = AwarenessParams::default();
-        a.proactive_vision = true;
-        a.vision_authorized = true;
-        a.vision_min_interval_minutes = 10;
-        a.vision_daily_cap = 30;
-        a.vision_process_rules = vec![VisionProcessRule { process: "code".into(), title_keyword: None }];
-        a.vision_on_significant_change = false;
-        let mut g = ScreenGlance::new(&a);
+        let a = AwarenessParams {
+            proactive_vision: true,
+            vision_authorized: true,
+            vision_process_rules: vec![VisionProcessRule { process: "code".into(), title_keyword: None }],
+            vision_on_significant_change: false,
+            ..Default::default()
+        };
+        let g = ScreenGlance::new(&a);
         assert!(!g.important());
-        {
-            let mut st = GLANCE_STATE.lock().unwrap();
-            st.day = "2026-10-25".into();
-            st.glances_today = 0;
-            st.last_success = None;
-        }
+        let now = Instant::now();
+        let mut st = GlanceState::default();
         let mut c = ctx(10, 0, 5, Some(100));
-        c.fg_process = Some("code".into());
-        c.fg_title = Some("main.rs".into());
-        let i = g.poll(&c).expect("rule hit");
-        assert_eq!(i.trigger, "screen-glance");
-        assert!(!i.important);
-        assert_eq!(i.glance_kind, Some(GlanceKind::Rule));
+        c.foreground = Some(WindowInfo::new(1, 12, "code".into(), "main.rs".into()));
+        let intent = g.decide(&c, &mut st, now).expect("rule hit");
+        assert_eq!(intent.trigger, "screen-glance");
+        assert!(!intent.important);
+        assert_eq!(intent.glance.unwrap().kind, GlanceKind::Rule);
+        st.last_success = Some(now);
+        st.glances_today = 1;
+        assert!(g.decide(&c, &mut st, now).is_none(), "min interval");
+        st.glances_today = 30;
+        assert!(g.decide(&c, &mut st, now + Duration::from_secs(601)).is_none(), "daily cap");
+    }
 
-        {
-            let mut st = GLANCE_STATE.lock().unwrap();
-            st.last_success = Some(std::time::Instant::now());
-            st.glances_today = 1;
+    #[test]
+    fn retry_is_per_window_and_stops_after_two_failures() {
+        let mut params = AwarenessParams::default();
+        params
+            .vision_process_rules
+            .push(crate::config::VisionProcessRule { process: "code".into(), title_keyword: None });
+        let trigger = ScreenGlance::new(&params);
+        let start = Instant::now();
+        let mut state = GlanceState::default();
+        let mut ctx = ctx(10, 0, 5, Some(100));
+        let target = WindowInfo::new(4, 11, "code".into(), "main.rs".into());
+        ctx.foreground = Some(target.clone());
+        let error = CaptureFailure::Capture { stage: "CreateForWindow", code: Some(0x80070057) };
+        let mut tries = Vec::new();
+        for elapsed in (0..=7200).step_by(30) {
+            let now = start + Duration::from_secs(elapsed);
+            if trigger.decide(&ctx, &mut state, now).is_some() {
+                tries.push(elapsed);
+                state.failed(target.id, &error, now);
+            }
         }
-        assert!(g.poll(&c).is_none(), "min interval");
+        assert_eq!(tries, [0, 300]);
+        assert_eq!(state.glances_today, 0);
+        assert!(state.last_success.is_none());
+        for (hwnd, pid) in [(5, 11), (4, 12)] {
+            ctx.foreground = Some(WindowInfo::new(hwnd, pid, "code".into(), "main.rs".into()));
+            assert!(trigger.decide(&ctx, &mut state, start).is_some());
+        }
+        ctx.foreground = Some(target.clone());
+        assert!(trigger.decide(&ctx, &mut state, start + Duration::from_secs(7200)).is_none());
+        state.failures.remove(&target.id);
+        assert!(trigger.decide(&ctx, &mut state, start).is_some());
+        let changed = CaptureFailure::denied(gate::CaptureDeny::TargetChanged, Some(&target));
+        assert_eq!(state.failed(target.id, &changed, start), 0);
+        assert!(state.failures.is_empty());
+    }
 
-        {
-            let mut st = GLANCE_STATE.lock().unwrap();
-            st.last_success = Some(std::time::Instant::now() - std::time::Duration::from_secs(601));
-            st.glances_today = 30;
-        }
-        assert!(g.poll(&c).is_none(), "daily cap");
+    #[test]
+    fn insignificant_change_is_remembered_without_spending_quota() {
+        let trigger = ScreenGlance::new(&AwarenessParams::default());
+        let now = Instant::now();
+        let mut state = GlanceState::default();
+        let mut c = ctx(10, 0, 5, Some(100));
+        c.foreground = Some(WindowInfo::new(1, 22, "msedge".into(), "同名标签".into()));
+        assert!(trigger.decide(&c, &mut state, now).is_none(), "启动时只记录");
+        assert!(trigger.decide(&c, &mut state, now).is_none());
+        let grid = vec![42.0; 64 * 36 * 3];
+        state.last_hsv = Some(grid.clone());
+        c.foreground.as_mut().unwrap().id.hwnd = 2;
+        let glance = trigger.decide(&c, &mut state, now).unwrap().glance.unwrap();
+        assert_eq!(glance.kind, GlanceKind::ChangeCheck);
+        assert!(!state.accept(&glance, &grid));
+        assert!(trigger.decide(&c, &mut state, now + GLANCE_RETRY).is_none());
+        assert!(state.last_success.is_none());
+        assert_eq!(state.glances_today, 0);
+        c.foreground.as_mut().unwrap().title = "新标签".into();
+        assert!(trigger.decide(&c, &mut state, now).is_some());
+    }
 
-        // 上次没看成（门禁、截图失败、变化不显著）：5 分钟内不再试
-        {
-            let mut st = GLANCE_STATE.lock().unwrap();
-            st.glances_today = 0;
-            st.last_success = None;
-            st.last_try = Some(std::time::Instant::now());
+    #[test]
+    fn desktop_never_triggers_even_with_explorer_rule() {
+        let mut params = AwarenessParams::default();
+        params
+            .vision_process_rules
+            .push(crate::config::VisionProcessRule { process: "explorer".into(), title_keyword: None });
+        let trigger = ScreenGlance::new(&params);
+        let mut c = ctx(10, 0, 5, Some(100));
+        let mut w = WindowInfo::new(1, 22, "explorer".into(), "".into());
+        w.class_name = "Progman".into();
+        c.foreground = Some(w);
+        let mut state = GlanceState::default();
+        let start = Instant::now();
+        for elapsed in (0..7200).step_by(30) {
+            assert!(trigger.decide(&c, &mut state, start + Duration::from_secs(elapsed)).is_none());
         }
-        assert!(g.poll(&c).is_none(), "retry backoff");
-        GLANCE_STATE.lock().unwrap().last_try = Some(std::time::Instant::now() - std::time::Duration::from_secs(GLANCE_RETRY_SECS));
-        assert!(g.poll(&c).is_some());
-        GLANCE_STATE.lock().unwrap().last_try = None;
-
-        // 画面变化：启动后第一次只记下前台窗口，换了窗口才看
-        let mut a2 = a.clone();
-        a2.vision_process_rules.clear();
-        a2.vision_on_significant_change = true;
-        let mut g2 = ScreenGlance::new(&a2);
-        {
-            let mut st = GLANCE_STATE.lock().unwrap();
-            st.last_proc.clear();
-            st.last_title.clear();
-            st.glances_today = 0;
-            st.last_success = None;
-            st.last_try = None;
-        }
-        c.fg_process = Some("claude".into());
-        c.fg_title = Some("Claude".into());
-        assert!(g2.poll(&c).is_none(), "启动后第一次不看");
-        assert!(g2.poll(&c).is_none(), "没换窗口不看");
-        c.fg_process = Some("chrome".into());
-        assert_eq!(g2.poll(&c).and_then(|i| i.glance_kind), Some(GlanceKind::ChangeCheck));
-        let mut st = GLANCE_STATE.lock().unwrap();
-        st.last_proc.clear();
-        st.last_title.clear();
+        assert!(state.failures.is_empty());
+        c.foreground.as_mut().unwrap().class_name = "CabinetWClass".into();
+        assert!(trigger.decide(&c, &mut state, start).is_some());
     }
 
     #[test]
