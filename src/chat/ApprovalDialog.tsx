@@ -1,6 +1,8 @@
+import "../shared/conversation.css";
+import { Icon } from "../shared/Icon";
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, type ApprovalRequest } from "../shared/api";
+import { api, errorText, type ApprovalRequest, type ChatRequest } from "../shared/api";
 
 function DiffView({ diff }: { diff: string }) {
   return (
@@ -8,7 +10,16 @@ function DiffView({ diff }: { diff: string }) {
       {diff.split("\n").map((raw, i) => {
         // CRLF 文件的 diff 行末带 \r，显示时去掉，否则会多出空行
         const line = raw.replace(/\r$/, "");
-        const cls = line.startsWith("+++") || line.startsWith("---") ? "file" : line.startsWith("@@") ? "hunk" : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
+        const cls =
+          line.startsWith("+++") || line.startsWith("---")
+            ? "file"
+            : line.startsWith("@@")
+              ? "hunk"
+              : line.startsWith("+")
+                ? "add"
+                : line.startsWith("-")
+                  ? "del"
+                  : "";
         return (
           <div key={i} className={cls}>
             {line || " "}
@@ -23,7 +34,20 @@ function DiffView({ diff }: { diff: string }) {
  * 模型要写入或修改文件时的确认框；排队处理，任意窗口回答后所有窗口同步关闭。
  * inline：嵌在气泡里显示（不是全屏遮罩）。
  */
-export function ApprovalDialog({ inline = false, onPendingChange }: { inline?: boolean; onPendingChange?: (pending: boolean) => void }) {
+export function ApprovalDialog({
+  inline = false,
+  onPendingChange,
+  onExpand,
+  owner,
+}: {
+  inline?: boolean;
+  onPendingChange?: (pending: boolean) => void;
+  onExpand?: () => void;
+  owner?: ChatRequest | null;
+}) {
+  const [full, setFull] = useState<{ id: number; diff: string }>();
+  const [answering, setAnswering] = useState(false);
+  const [error, setError] = useState("");
   const [queue, setQueue] = useState<ApprovalRequest[]>([]);
 
   useEffect(() => {
@@ -31,26 +55,64 @@ export function ApprovalDialog({ inline = false, onPendingChange }: { inline?: b
   }, [queue.length, onPendingChange]);
 
   useEffect(() => {
+    let lastResolved = -1;
+    const enqueue = (request: ApprovalRequest) => {
+      setQueue((queue) =>
+        request.id <= lastResolved || queue.some((r) => r.id === request.id) ? queue : [...queue, request],
+      );
+    };
     const subs = Promise.all([
-      listen<ApprovalRequest>("tool-approval", (e) => setQueue((q) => [...q, e.payload])),
-      listen<number>("tool-approval-done", (e) => setQueue((q) => q.filter((r) => r.id !== e.payload))),
+      listen<ApprovalRequest>("tool-approval", (e) => enqueue(e.payload)),
+      listen<number>("tool-approval-done", (e) => {
+        lastResolved = Math.max(lastResolved, e.payload);
+        setQueue((queue) => queue.filter((r) => r.id !== e.payload));
+        setAnswering(false);
+        setFull(undefined);
+        setError("");
+      }),
     ]);
-    return () => void subs.then((fns) => fns.forEach((f) => f()));
+    void subs.then(() => api.pendingApprovals()).then((requests) => requests.forEach(enqueue));
+    return () => void subs.then((fns) => fns.forEach((fn) => fn()));
   }, []);
 
   const req = queue[0];
+  useEffect(() => {
+    let current = true;
+    if (!inline && req?.truncated) {
+      void api.approvalDiff(req.id).then(
+        (diff) => {
+          if (current) setFull({ id: req.id, diff });
+        },
+        (reason) => {
+          if (current) setError(errorText(reason));
+        },
+      );
+    }
+    return () => {
+      current = false;
+    };
+  }, [req, inline]);
   if (!req) return null;
-  const answer = (d: "allow" | "allowTurn" | "deny") => {
-    setQueue((q) => q.filter((r) => r.id !== req.id));
-    void api.toolApprove(req.id, d);
+  const answer = async (decision: "allow" | "allowTurn" | "deny") => {
+    setAnswering(true);
+    try {
+      await api.toolApprove(req.id, decision);
+    } catch (reason) {
+      setAnswering(false);
+      setError(errorText(reason));
+    }
   };
+  const loadingDiff = !inline && req.truncated && full?.id !== req.id;
+  const ownerName = owner && owner.id === req.requestId && owner.persona === req.persona ? owner.name : req.persona;
   const verb = req.created ? "新建文件" : req.tool === "write_file" ? "覆盖文件" : "修改文件";
 
   return (
     <div className={inline ? "approval-inline" : "approval-backdrop"}>
-      <div className="approval" role="dialog" aria-modal={!inline}>
+      <div className="approval" role="dialog" aria-label="文件修改确认" aria-modal={!inline}>
         <header>
-          <strong>{verb}</strong>
+          <strong>
+            <Icon name="warning" size={14} /> {ownerName} · {verb}
+          </strong>
           <span className="stats">
             <span className="add">+{req.added}</span> <span className="del">-{req.removed}</span>
           </span>
@@ -58,17 +120,36 @@ export function ApprovalDialog({ inline = false, onPendingChange }: { inline?: b
         <div className="path" title={req.path}>
           {req.path}
         </div>
-        <DiffView diff={req.diff} />
+        {inline ? (
+          <button onClick={onExpand}>展开核对完整差异</button>
+        ) : (
+          <DiffView diff={full?.id === req.id ? full.diff : req.diff} />
+        )}
+        {error && (
+          <div role="alert" className="error">
+            {error}
+          </div>
+        )}
         <footer>
-          <span className="muted small">{queue.length > 1 ? `还有 ${queue.length - 1} 个待确认` : inline ? "5 分钟不确认自动拒绝" : "5 分钟内不确认会自动拒绝"}</span>
-          <button className="danger" onClick={() => answer("deny")}>
+          <span className="muted small">
+            {queue.length > 1
+              ? `还有 ${queue.length - 1} 个待确认`
+              : inline
+                ? "5 分钟不确认自动拒绝"
+                : "5 分钟内不确认会自动拒绝"}
+          </span>
+          <button disabled={answering} className="danger" onClick={() => answer("deny")}>
             拒绝
           </button>
-          <button onClick={() => answer("allowTurn")} title="这一轮里后续的写入和修改不再询问">
-            本轮都允许
+          <button
+            disabled={answering || loadingDiff}
+            onClick={() => answer("allowTurn")}
+            title="这一轮里后续的写入和修改不再询问"
+          >
+            本轮允许
           </button>
-          <button className="primary" onClick={() => answer("allow")}>
-            允许
+          <button disabled={answering || loadingDiff} className="primary" onClick={() => answer("allow")}>
+            仅本次允许
           </button>
         </footer>
       </div>

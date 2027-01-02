@@ -13,7 +13,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "tauri": "tauri",
-    "skin:bird": "node tools/bird-skin/generate.mjs"
+    "skin:bird": "node tools/bird-skin/generate.mjs",
+    "test:ui": "uv run --no-project tools/ui-check/check.py",
+    "test:desktop": "uv run --no-project tools/ui-check/native.py"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",

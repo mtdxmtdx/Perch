@@ -6,6 +6,7 @@ mod chat;
 mod clock;
 mod commands;
 mod config;
+mod drafts;
 mod files;
 mod imagegen;
 mod llm;
@@ -31,13 +32,14 @@ use pet::{Metrics, Shared, SharedState};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Response;
-use tauri::{AppHandle, Manager, State, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
 
 pub struct AppState {
     pub shared: SharedState,
     pub config: Mutex<config::Config>,
     pub store: store::Store,
     pub chat: chat::ChatRuntime,
+    pub drafts: drafts::Drafts,
     pub voice: voice::VoiceRuntime,
     pub agents: agents::AgentRuntime,
 }
@@ -62,21 +64,26 @@ struct SkinMetrics {
     can_sit: bool,
 }
 
-fn current_skin(state: &AppState) -> Option<skin::SkinEntry> {
+fn current_skin(state: &AppState, preview: Option<String>) -> Result<Option<skin::SkinEntry>, String> {
+    // 预览只允许读取程序已经发现的皮肤，不改当前皮肤，也不加载第三方插件。
+    if let Some(id) = preview {
+        let entry = skin::list().into_iter().find(|entry| entry.id == id).ok_or("找不到这套皮肤")?;
+        return Ok(Some(entry));
+    }
     let cfg = state.config.lock().unwrap();
-    skin::resolve(cfg.skin.as_deref())
+    Ok(skin::resolve(cfg.skin.as_deref()))
 }
 
 /// 当前皮肤的 pet.json 等信息；没有任何皮肤时返回 null，前端改用占位形象
 #[tauri::command]
-fn skin_info(state: State<AppState>) -> Result<Option<skin::SkinInfo>, String> {
-    current_skin(&state).map(|e| skin::load_info(&e)).transpose()
+fn skin_info(state: State<AppState>, preview: Option<String>) -> Result<Option<skin::SkinInfo>, String> {
+    current_skin(&state, preview)?.map(|e| skin::load_info(&e)).transpose()
 }
 
 /// 读当前皮肤目录里的文件，交给前端的渲染器解析
 #[tauri::command]
-fn skin_file(state: State<AppState>, path: String) -> Result<Response, String> {
-    let entry = current_skin(&state).ok_or("没有可用的皮肤")?;
+fn skin_file(state: State<AppState>, path: String, preview: Option<String>) -> Result<Response, String> {
+    let entry = current_skin(&state, preview)?.ok_or("没有可用的皮肤")?;
     skin::file_bytes(&entry, &path).map(Response::new)
 }
 
@@ -182,6 +189,7 @@ pub fn run() {
             config: Mutex::new(cfg),
             store,
             chat: chat::ChatRuntime::default(),
+            drafts: drafts::Drafts::default(),
             voice: voice::VoiceRuntime::default(),
             agents: agents::AgentRuntime::default(),
         })
@@ -194,6 +202,12 @@ pub fn run() {
             renderer_plugin,
             pointer_down,
             show_menu,
+            tray::desktop_get,
+            tray::desktop_action,
+            commands::conversation_profile,
+            commands::theme_get,
+            commands::settings_model,
+            commands::hotkey_retry,
             commands::settings_get,
             commands::settings_save,
             commands::provider_set_key,
@@ -202,6 +216,13 @@ pub fn run() {
             antigravity::antigravity_models,
             antigravity::antigravity_clear,
             commands::persona_activate,
+            drafts::draft_get,
+            drafts::draft_put,
+            drafts::draft_image,
+            chat::chat_restore,
+            chat::pending_approvals,
+            chat::approval_diff,
+            windows::conversation_switch,
             commands::chat_history,
             commands::chat_send,
             commands::chat_cancel,
@@ -251,6 +272,7 @@ pub fn run() {
                 if matches!(window.label(), windows::CHAT | windows::SETTINGS) {
                     api.prevent_close();
                     let _ = window.hide();
+                    let _ = window.emit_to(window.label(), "surface-visible", false);
                 }
             }
         })

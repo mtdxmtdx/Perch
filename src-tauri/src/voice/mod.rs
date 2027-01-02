@@ -26,6 +26,7 @@ pub struct VoiceRuntime {
     hotkey_error: Mutex<Option<String>>,
     /// 每次录音一个编号：实时预览循环发现编号变了（已松开）就停，晚到的预览结果也会被丢掉
     take: AtomicU64,
+    persona: Mutex<String>,
 }
 
 /// 录音时每隔多久重新识别一次已录到的部分，做实时预览
@@ -37,14 +38,15 @@ const PREVIEW_MIN_SECONDS: f32 = 0.6;
 #[derive(Serialize, Clone)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum VoiceEvent {
-    Recording,
+    Recording { persona: String },
     Level { level: f32 },
     /// 录音过程中的实时识别结果（说到哪儿识别到哪儿）
     Partial { text: String },
     Recognizing,
     Idle,
-    /// sent=false 时前端把文字填进输入框
-    Result { text: String, sent: bool },
+    /// 识别完成后即可继续输入，自动发送的回执可能稍后才到。
+    Result,
+    Sent { persona: String, text: String },
     Error { error: String },
 }
 
@@ -56,9 +58,13 @@ pub fn report_error(app: &AppHandle, error: String) {
     emit(app, VoiceEvent::Error { error });
 }
 
+pub fn report_sent(app: &AppHandle, persona: &str, text: &str) {
+    emit(app, VoiceEvent::Sent { persona: persona.into(), text: text.into() });
+}
+
 fn model_paths(app: &AppHandle) -> Result<models::ModelPaths, String> {
     let dir = app.state::<AppState>().config.lock().unwrap().voice.model_dir.clone();
-    models::locate(dir.as_deref()).map_err(|_| "语音模型还没下载，请到 设置 → 语音 里下载".to_string())
+    models::locate(dir.as_deref()).map_err(|_| "语音模型还没下载，请到 设置 → 语音与感知 → 录音与朗读 里下载".to_string())
 }
 
 /// 取已加载的识别器，没有就加载（约 1~2 秒，放在阻塞线程里）
@@ -86,12 +92,12 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     if rec.is_some() {
         return Ok(());
     }
-    let (enabled, runtime_dir) = {
+    let (enabled, runtime_dir, persona) = {
         let cfg = state.config.lock().unwrap();
-        (cfg.voice.enabled, cfg.voice.runtime_dir.clone())
+        (cfg.voice.enabled, cfg.voice.runtime_dir.clone(), cfg.active_persona.clone())
     };
     if !enabled {
-        return Err("语音输入没有开启，可以到 设置 → 语音 里打开".into());
+        return Err("语音输入没有开启，可以到 设置 → 语音与感知 → 录音与朗读 里打开".into());
     }
     // 调用任何 sherpa 接口之前先把运行库加载进来
     runtime::ensure_loaded(runtime_dir.as_deref())?;
@@ -101,9 +107,10 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
     let device = state.config.lock().unwrap().voice.device.clone();
     let app2 = app.clone();
     let r = mic::start(device, move |level| emit(&app2, VoiceEvent::Level { level }))?;
+    *state.voice.persona.lock().unwrap() = persona.clone();
     *rec = Some(r);
-    drop(rec);
     let take = state.voice.take.fetch_add(1, Ordering::SeqCst) + 1;
+    drop(rec);
 
     // 在聊天窗口里按住说话时不弹气泡；其余情况（快捷键）弹出气泡显示录音状态
     let bubble_visible = state.shared.lock().unwrap().bubble_visible;
@@ -115,7 +122,7 @@ pub fn start(app: &AppHandle) -> Result<(), String> {
         windows::open_bubble(app, "input");
     }
     chat::set_speech(app, Some("listen"), None);
-    emit(app, VoiceEvent::Recording);
+    emit(app, VoiceEvent::Recording { persona });
     // 趁说话的时间把模型加载好（第一次用时），然后边录边识别做实时预览
     let app3 = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -174,9 +181,12 @@ async fn preview_loop(app: &AppHandle, take: u64, asr: Arc<asr::Asr>) {
 /// 结束录音并识别（快捷键松开 / 松开 🎤）。send 为 None 时按设置决定是否直接发送
 pub async fn stop(app: &AppHandle, send: Option<bool>) -> Result<String, String> {
     let state = app.state::<AppState>();
-    let Some(rec) = state.voice.recorder.lock().unwrap().take() else { return Ok(String::new()) };
-    // 让实时预览立刻停下
-    state.voice.take.fetch_add(1, Ordering::SeqCst);
+    let (rec, persona, take) = {
+        let mut recording = state.voice.recorder.lock().unwrap();
+        let Some(rec) = recording.take() else { return Ok(String::new()) };
+        let take = state.voice.take.fetch_add(1, Ordering::SeqCst) + 1;
+        (rec, state.voice.persona.lock().unwrap().clone(), take)
+    };
     emit(app, VoiceEvent::Recognizing);
     chat::set_speech(app, Some("think"), None);
 
@@ -188,6 +198,9 @@ pub async fn stop(app: &AppHandle, send: Option<bool>) -> Result<String, String>
             .map_err(|e| e.to_string())?
     }
     .await;
+    if state.voice.take.load(Ordering::SeqCst) != take {
+        return Ok(String::new());
+    }
     chat::set_speech(app, None, None);
 
     let text = match result {
@@ -201,27 +214,44 @@ pub async fn stop(app: &AppHandle, send: Option<bool>) -> Result<String, String>
         emit(app, VoiceEvent::Error { error: "没听清，再说一次？".into() });
         return Ok(text);
     }
-    let send = send.unwrap_or_else(|| state.config.lock().unwrap().voice.auto_send);
-    emit(app, VoiceEvent::Result { text: text.clone(), sent: send });
+    let send = {
+        let cfg = state.config.lock().unwrap();
+        send.unwrap_or(cfg.voice.auto_send) && cfg.active_persona().id == persona
+    };
+    if !send {
+        state.drafts.append(app, &persona, &text, Vec::new());
+    }
+    emit(app, VoiceEvent::Result);
     if send {
-        let (app2, t) = (app.clone(), text.clone());
-        tauri::async_runtime::spawn(async move {
-            // 发送前就失败的（比如上一条还没回完）不会有对话事件，在气泡里提示
-            if let Err(e) = chat::send(app2.clone(), t, Vec::new()).await {
-                if e.contains("还没回完") || e.contains("配置") {
-                    emit(&app2, VoiceEvent::Error { error: e });
-                }
-            }
-        });
+        tauri::async_runtime::spawn(send_recognized(app.clone(), persona, text.clone(), take));
     }
     Ok(text)
+}
+
+async fn send_recognized(app: AppHandle, persona: String, text: String, take: u64) {
+    let Err(failure) = chat::send(app.clone(), persona.clone(), None, text.clone()).await else {
+        return;
+    };
+    // 已入库的消息由原消息旁的恢复按钮处理，不能再追加一次。
+    if failure.recorded {
+        return;
+    }
+    let state = app.state::<AppState>();
+    state.drafts.append(&app, &persona, &text, Vec::new());
+    if state.voice.take.load(Ordering::SeqCst) == take {
+        report_error(&app, format!("{}。语音已保留在原角色的草稿中", failure.message));
+    }
 }
 
 /// 放弃这次录音
 pub fn cancel(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if let Some(rec) = state.voice.recorder.lock().unwrap().take() {
+    let recorder = {
+        let mut recording = state.voice.recorder.lock().unwrap();
         state.voice.take.fetch_add(1, Ordering::SeqCst);
+        recording.take()
+    };
+    if let Some(rec) = recorder {
         std::thread::spawn(move || drop(rec.finish()));
     }
     chat::set_speech(app, None, None);

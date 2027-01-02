@@ -6,6 +6,7 @@ src-tauri/gen/
 
 # 本地开发笔记（不公开）
 PLAN.md
+/.repair-artifacts/
 
 # 图标原图（处理后的版本在 src-tauri/icons/source.png）
 /小鸟栖息代码窗口之上.png

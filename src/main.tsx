@@ -1,32 +1,46 @@
 import { createRoot } from "react-dom/client";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { PetView } from "./pet/PetView";
-import { Bubble } from "./bubble/Bubble";
-import { ChatWindow } from "./chat/ChatWindow";
-import { Settings } from "./settings/Settings";
-import { StatusTags } from "./status/StatusTags";
+import { listen } from "@tauri-apps/api/event";
+import { api } from "./shared/api";
 import "./styles.css";
 
-// 所有窗口共用一个前端包，按窗口 label 渲染不同界面
 const label = getCurrentWebviewWindow().label;
-
-if (label === "pet" || label === "bubble" || label === "status") {
-  // 透明窗口不需要浏览器默认的右键菜单和拖拽
-  window.addEventListener("contextmenu", (e) => e.preventDefault());
-} else {
-  document.documentElement.classList.add("opaque");
+const html = document.documentElement;
+html.dataset.window = label;
+const dark = matchMedia("(prefers-color-scheme: dark)");
+let theme = "system";
+function applyTheme() {
+  html.dataset.theme = theme === "system" ? (dark.matches ? "dark" : "light") : theme;
 }
-window.addEventListener("dragstart", (e) => {
-  if ((e.target as HTMLElement).tagName === "IMG") e.preventDefault();
+applyTheme();
+dark.addEventListener("change", applyTheme);
+if (label !== "pet" && label !== "status") {
+  const sync = async () => {
+    theme = await api.themeGet() || "system";
+    applyTheme();
+  };
+  void listen("settings-changed", sync).then(sync);
+}
+
+if (label === "pet" || label === "status") {
+  window.addEventListener("contextmenu", event => event.preventDefault());
+} else if (label !== "bubble") {
+  html.classList.add("opaque");
+}
+window.addEventListener("dragstart", event => {
+  if (event.target instanceof HTMLImageElement) event.preventDefault();
 });
 
-const views: Record<string, () => React.JSX.Element | null> = {
-  pet: PetView,
-  bubble: Bubble,
-  chat: ChatWindow,
-  settings: Settings,
-  status: StatusTags,
-};
-const View = views[label] ?? PetView;
+// 独立加载各窗口。常驻桌宠不解析设置表单和 Markdown。
+async function loadView() {
+  switch (label) {
+    case "bubble": return (await import("./bubble/Bubble")).Bubble;
+    case "chat": return (await import("./chat/ChatWindow")).ChatWindow;
+    case "status": return (await import("./status/StatusTags")).StatusTags;
+    case "settings": return (await import("./settings/Settings")).Settings;
+    default: return (await import("./pet/PetView")).PetView;
+  }
+}
 
-createRoot(document.getElementById("root")!).render(<View />);
+const root = createRoot(document.getElementById("root")!);
+void loadView().then(View => root.render(<View />));

@@ -130,11 +130,7 @@ pub fn start(device: Option<String>, on_level: impl Fn(f32) + Send + 'static) ->
         let _ = ready_tx.send(Ok((buf.clone(), rate)));
 
         let limit = rate as usize * MAX_SECONDS as usize;
-        loop {
-            match stop_rx.recv_timeout(Duration::from_millis(50)) {
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                _ => break,
-            }
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(Duration::from_millis(50)) {
             let lv = std::mem::take(&mut *level.lock().unwrap());
             // 说话时 RMS 大约 0.02~0.3，放大一些方便显示
             on_level((lv * 6.0).min(1.0));

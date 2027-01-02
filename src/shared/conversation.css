@@ -1,0 +1,282 @@
+.approval-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+}
+.approval {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  width: 100%;
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.approval header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px 4px;
+}
+.approval .stats {
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 12.5px;
+}
+.approval .add {
+  color: var(--ok);
+}
+.approval .del {
+  color: var(--danger);
+}
+.approval .path {
+  padding: 0 14px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.approval footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+}
+.approval footer .muted {
+  margin-right: auto;
+}
+.diff {
+  margin: 0;
+  padding: 6px 0;
+  overflow: auto;
+  flex: 1;
+  min-height: 80px;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  font-family: "Cascadia Code", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.diff > div {
+  padding: 0 12px;
+  white-space: pre;
+}
+.diff .add {
+  background: rgba(63, 138, 79, 0.16);
+  color: inherit;
+}
+.diff .del {
+  background: rgba(200, 65, 47, 0.16);
+  color: inherit;
+}
+.diff .hunk {
+  color: var(--accent);
+}
+.diff .file {
+  color: var(--muted);
+}
+/* 气泡里的修改确认 */
+.approval-inline .approval {
+  box-shadow: none;
+  border-color: var(--accent);
+}
+.approval-inline .approval header {
+  padding: 8px 10px 2px;
+}
+.approval-inline .approval .path {
+  padding: 0 10px 6px;
+}
+.approval-inline .diff {
+  max-height: 180px;
+  font-size: 11.5px;
+}
+.approval-inline .diff > div {
+  padding: 0 8px;
+}
+.approval-inline .approval footer {
+  padding: 8px 10px;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.approval-inline .approval footer .muted {
+  flex-basis: 100%;
+  margin-right: 0;
+}
+.approval-inline .approval footer button {
+  padding: 4px 9px;
+}
+
+/* 语音 */
+.voice-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.voice-status .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  animation: pulse 1s ease-in-out infinite;
+}
+.voice-status .meter {
+  flex: 1;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.voice-status .meter span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 60ms linear;
+}
+.voice-heard {
+  font-size: 12.5px;
+}
+button.mic.on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.approval footer {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.approval footer .muted {
+  flex: 1 0 100%;
+}
+.approval .path,
+.diff,
+.md,
+.plain,
+.bubble-reply {
+  user-select: text;
+}
+.diff > div {
+  min-width: max-content;
+}
+
+button.icon,
+.send,
+.back-bottom {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--accent);
+}
+button.icon {
+  min-width: 30px;
+  min-height: 30px;
+  padding: 5px;
+}
+.composer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-width: 0;
+}
+.composer:empty {
+  display: none;
+}
+.composer textarea {
+  width: 100%;
+  border: 0;
+  padding: 4px 6px;
+  field-sizing: content;
+  min-height: 36px;
+  max-height: 130px;
+  line-height: 1.55;
+  background: transparent;
+  resize: none;
+}
+.composer textarea:focus-visible {
+  outline-offset: 0;
+}
+.composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.composer .send {
+  margin-left: auto;
+  border-radius: 18px;
+  padding: 5px 14px;
+  font-weight: 600;
+  font-size: 13px;
+}
+.composer .chips,
+.commands {
+  max-height: 116px;
+  overflow: auto;
+  padding: 3px;
+}
+.chip svg {
+  flex: none;
+}
+.chip button {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+}
+.chip.failed {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.chip-img {
+  width: 22px;
+  height: 22px;
+  object-fit: cover;
+  border-radius: 5px;
+}
+.composer .error,
+.draft-conflict,
+.voice-heard {
+  max-height: 105px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.commands {
+  display: grid;
+  gap: 2px;
+}
+.commands button {
+  padding: 5px 8px;
+  display: flex;
+  justify-content: space-between;
+  border: none;
+  background: transparent;
+  text-align: left;
+}
+.commands span,
+.draft-conflict {
+  color: var(--muted);
+  font-size: var(--small);
+}
+.commands .current,
+.commands button:hover {
+  background: var(--accent-soft);
+}
+.approval-inline .approval footer button {
+  font-size: 12px;
+  padding: 5px 7px;
+}
+.approval-inline .approval > button {
+  margin: 4px 10px;
+  color: var(--accent);
+}

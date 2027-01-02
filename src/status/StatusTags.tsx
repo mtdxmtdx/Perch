@@ -1,3 +1,4 @@
+import { Icon } from "../shared/Icon";
 // Agent 状态标签：桌宠身边的小胶囊，"Claude Code · 思考中"。
 // 窗口点击穿透、由控制线程跟着桌宠摆放；这里只负责画出来并上报尺寸（没有标签时上报 0，窗口停到屏幕外）。
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -41,15 +42,15 @@ function Tag({ s }: { s: SessionView }) {
 }
 
 export function StatusTags() {
-  const sessions = useSessions();
   const [enabled, setEnabled] = useState(true);
+  const sessions = useSessions(enabled);
   const [side, setSide] = useState<"left" | "right">("right");
   const [seeing, setSeeing] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const reported = useRef("");
 
   useEffect(() => {
-    const load = () => void api.settingsGet().then((s) => setEnabled(s.agents.status_tag !== false));
+    const load = () => void api.conversationProfile().then(s => setEnabled(s.statusTag));
     load();
     const uns = [
       listen("settings-changed", load),
@@ -81,7 +82,7 @@ export function StatusTags() {
     <div ref={box} className={`tags ${side}`}>
       {seeing && (
         <div className="tag seeing">
-          <span className="dot" />
+          <Icon name="eye" size={15} />
           <span className="who">Perch</span>
           <span className="what">正在看屏</span>
         </div>

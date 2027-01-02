@@ -177,7 +177,7 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     while let Some(c) = cur {
         let text = c.to_string();
         if !out.contains(&text) {
-            out.push_str("：");
+            out.push('：');
             out.push_str(&text);
         }
         cur = c.source();

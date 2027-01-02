@@ -66,7 +66,7 @@ pub enum Backend {
 
 impl Backend {
     pub fn from_config(cfg: &Config) -> Result<Self, String> {
-        let p: &Provider = cfg.provider(cfg.roles.image.as_deref()).ok_or("还没有配置生图模型，请在设置 → 模型 → 模型用途里选择")?;
+        let p: &Provider = cfg.provider(cfg.roles.image.as_deref()).ok_or("还没有配置生图模型，请在设置 → 对话与模型 → 模型用途里选择")?;
         Ok(Backend::OpenAiCompat(OpenAiCompatImage { ep: Endpoint::from_provider(p) }))
     }
 
@@ -96,7 +96,7 @@ pub fn pictures_dir() -> PathBuf {
         return crate::config::data_dir().join("pictures");
     }
     // 改名前的图存在"图片\table-pet"，留在原处（聊天记录里写着那个位置），新图存到"图片\Perch"
-    dirs::picture_dir().unwrap_or_else(|| crate::config::data_dir()).join("Perch")
+    dirs::picture_dir().unwrap_or_else(crate::config::data_dir).join("Perch")
 }
 
 /// 当天已生成张数，key 形如 "2026-10-24:3"

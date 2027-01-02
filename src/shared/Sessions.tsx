@@ -19,19 +19,33 @@ function fmt(s: number) {
   return `${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分`;
 }
 
-export function useSessions() {
-  const [list, setList] = useState<SessionView[]>([]);
+export function useSessions(showTime = true) {
+  const [snapshot, setSnapshot] = useState({ list: [] as SessionView[], at: Date.now() });
+  const [visible, setVisible] = useState(true);
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    void api.agentsOverview().then((o) => setList(o.sessions));
-    const un = listen<SessionView[]>("agents-changed", (e) => setList(e.payload));
-    // 让耗时数字走起来
-    const t = setInterval(() => setList((l) => l.map((s) => ({ ...s, seconds: s.seconds + 1 }))), 1000);
-    return () => {
-      clearInterval(t);
-      void un.then((f) => f());
-    };
+    let updated = false;
+    const subs = Promise.all([
+      listen<SessionView[]>("agents-changed", ({ payload }) => {
+        updated = true;
+        setSnapshot({ list: payload, at: Date.now() });
+      }),
+      listen<boolean>("surface-visible", e => setVisible(e.payload)),
+    ]);
+    void subs.then(() => api.agentsOverview()).then(({ sessions }) => {
+      if (!updated) setSnapshot({ list: sessions, at: Date.now() });
+    });
+    return () => void subs.then(fns => fns.forEach(fn => fn()));
   }, []);
-  return list;
+  const ticking = showTime && visible && snapshot.list.some(session => session.status !== "idle");
+  useEffect(() => {
+    if (!ticking) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [ticking]);
+  const elapsed = Math.max(0, Math.floor((now - snapshot.at) / 1000));
+  return ticking ? snapshot.list.map(s => ({ ...s, seconds: s.seconds + elapsed })) : snapshot.list;
 }
 
 export function SessionList({ list }: { list: SessionView[] }) {

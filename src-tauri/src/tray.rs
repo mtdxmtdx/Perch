@@ -156,8 +156,11 @@ pub fn after_skin_import(app: &AppHandle, entry: &skin::SkinEntry, apply: bool) 
         config::save(&cfg);
         drop(cfg);
         let _ = app.emit_to("pet", "pet-skin-changed", ());
+        // 从托盘导入后，已打开的设置页也要重新列出可选皮肤。
+        let _ = app.emit_to(crate::windows::SETTINGS, "settings-changed", ());
     }
     refresh_menu(app);
+    let _ = app.emit("desktop-changed", ());
 }
 
 /// 活动范围：None 所有显示器；Some 只在这块屏（不在那块屏的话控制线程会把它挪过去）
@@ -175,6 +178,7 @@ fn set_screen_scope(app: &AppHandle, scope: Option<String>, move_now: bool) {
     s.screen_scope = scope;
     drop(s);
     refresh_menu(app);
+    let _ = app.emit("desktop-changed", ());
 }
 
 pub fn refresh_menu(app: &AppHandle) {
@@ -274,4 +278,46 @@ pub fn handle(app: &AppHandle, id: &str) {
         }
     }
     refresh_menu(app);
+    let _ = app.emit("desktop-changed", ());
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Desktop {
+    work_mode: bool,
+    hide_fullscreen: bool,
+    fullscreen_switch: bool,
+    screen: Option<String>,
+    scale: f64,
+    skin: Option<String>,
+    screens: Vec<(String, String)>,
+}
+
+#[tauri::command]
+pub fn desktop_get(app: AppHandle) -> Desktop {
+    let cfg = app.state::<AppState>().config.lock().unwrap().clone();
+    let mut monitors = crate::pet::win::monitors();
+    monitors.sort_by_key(|m| (crate::pet::screens::number(&m.name).unwrap_or(99), m.full.l));
+    Desktop {
+        work_mode: cfg.work_mode,
+        hide_fullscreen: cfg.hide_on_fullscreen,
+        fullscreen_switch: cfg.fullscreen_switch,
+        screen: cfg.pet_screen,
+        scale: cfg.scale,
+        skin: skin::resolve(cfg.skin.as_deref()).map(|s| s.id),
+        screens: monitors.iter().enumerate().map(|(i, m)| (m.name.clone(), crate::pet::screens::label(m, i))).collect(),
+    }
+}
+
+#[tauri::command]
+pub fn desktop_action(app: AppHandle, action: String) -> Result<(), String> {
+    let allowed = matches!(action.as_str(), "work_mode" | "hide_fullscreen" | "fs_switch" | "screen:all" | "reset_pos")
+        || SCALES.iter().any(|(scale, _)| action == format!("scale:{scale}"))
+        || skin::list().iter().any(|s| action == format!("skin:{}", s.id))
+        || crate::pet::win::monitors().iter().any(|m| action == format!("screen:only:{}", m.name) || action == format!("screen:move:{}", m.name));
+    if !allowed {
+        return Err("桌面选项已不可用，请重新选择".into());
+    }
+    handle(&app, &action);
+    Ok(())
 }

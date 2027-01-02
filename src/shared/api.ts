@@ -177,12 +177,13 @@ export interface DownloadProgress {
 }
 
 export type VoiceEvent =
-  | { state: "recording" }
+  | { state: "recording"; persona: string }
   | { state: "level"; level: number }
   | { state: "partial"; text: string }
   | { state: "recognizing" }
   | { state: "idle" }
-  | { state: "result"; text: string; sent: boolean }
+  | { state: "result" }
+  | { state: "sent"; persona: string; text: string }
   | { state: "error"; error: string };
 
 export interface AgentsParams {
@@ -301,7 +302,38 @@ export interface AwarenessParams {
   vision_on_significant_change: boolean;
 }
 
+export interface Desktop {
+  workMode: boolean;
+  hideFullscreen: boolean;
+  fullscreenSwitch: boolean;
+  screen: string | null;
+  scale: number;
+  skin: string | null;
+  screens: [string, string][];
+}
+
+export interface ConversationProfile {
+  activePersona: string;
+  personas: Pick<Persona, "id" | "name">[];
+  voice: boolean;
+  relationship: boolean;
+  bubbleChars: number;
+  drawing: boolean;
+  configured: boolean;
+  statusTag: boolean;
+}
+
+export interface ModelChoice {
+  model: string | null;
+  source: string;
+  hasAux: boolean;
+  hasVision: boolean;
+  voice: string;
+}
+
 export interface SettingsView {
+  revision: string;
+  theme: string;
   providers: ProviderView[];
   roles: Roles;
   personas: Persona[];
@@ -345,6 +377,7 @@ export interface LocalVoice {
 }
 
 export interface SettingsIn {
+  theme: string;
   providers: Provider[];
   roles: Roles;
   personas: Persona[];
@@ -386,18 +419,44 @@ export interface Memory {
   updatedAt: number;
 }
 
-export type AttachmentIn =
-  | { kind: "path"; path: string }
-  | { kind: "imageData"; name: string; mime: string; data: string };
+export interface DraftItem {
+  key: string;
+  label: string;
+  path?: string | null;
+  image?: string;
+}
 
-export type ChatEvent =
+export interface Draft {
+  version: number;
+  text: string;
+  items: DraftItem[];
+}
+
+export interface ChatRequest {
+  id: number;
+  persona: string;
+  name: string;
+  userId: number | null;
+  text: string;
+  tools: ToolLine[];
+}
+
+export interface ChatSnapshot {
+  seq: number;
+  active: ChatRequest | null;
+  failure: { userId: number | null; error: string } | null;
+}
+
+export type ChatEvent = { seq: number; requestId: number | null } & (
+  | { type: "begin"; persona: string; name: string }
+  | { type: "finish"; persona: string; error: string | null }
   | { type: "user"; persona: string; message: Message }
   | { type: "start"; persona: string }
   | { type: "delta"; persona: string; text: string }
   | { type: "done"; persona: string; message: Message }
   | { type: "added"; persona: string; message: Message }
-  | { type: "error"; persona: string; error: string }
-  | { type: "tool"; persona: string; id: string; title: string; status: ToolStatus; detail: string | null };
+  | { type: "tool"; persona: string; id: string; title: string; status: ToolStatus; detail: string | null }
+);
 
 export type ToolStatus = "running" | "ok" | "error" | "denied";
 
@@ -409,10 +468,13 @@ export interface ToolLine {
 }
 
 export interface ApprovalRequest {
+  persona: string;
+  requestId: number;
   id: number;
   tool: "write_file" | "edit_file";
   path: string;
   diff: string;
+  truncated: boolean;
   added: number;
   removed: number;
   created: boolean;
@@ -420,7 +482,13 @@ export interface ApprovalRequest {
 
 export const api = {
   settingsGet: () => invoke<SettingsView>("settings_get"),
-  settingsSave: (settings: SettingsIn) => invoke<void>("settings_save", { settings }),
+  settingsSave: (settings: SettingsIn, expected: string) => invoke<string | null>("settings_save", { settings, expected }),
+  settingsModel: (settings: SettingsIn, persona: string) => invoke<ModelChoice>("settings_model", { settings, persona }),
+  conversationProfile: () => invoke<ConversationProfile>("conversation_profile"),
+  themeGet: () => invoke<string>("theme_get"),
+  desktopGet: () => invoke<Desktop>("desktop_get"),
+  desktopAction: (action: string) => invoke<void>("desktop_action", { action }),
+  hotkeyRetry: () => invoke<void>("hotkey_retry"),
   providerSetKey: (id: string, key: string) => invoke<void>("provider_set_key", { id, key }),
   antigravityStatus: (provider: Provider) => invoke<AntigravityStatus>("antigravity_status", { provider }),
   antigravityModels: (provider: Provider) => invoke<AntigravityModels>("antigravity_models", { provider }),
@@ -429,9 +497,16 @@ export const api = {
     invoke<string>("provider_test", { provider, key, imageOnly, embeddingOnly }),
   personaActivate: (id: string) => invoke<void>("persona_activate", { id }),
   chatHistory: (before?: number, limit?: number) =>
-    invoke<{ persona: string; personaName: string; messages: Message[] }>("chat_history", { before, limit }),
-  chatSend: (text: string, attachments: AttachmentIn[]) => invoke<void>("chat_send", { text, attachments }),
-  chatCancel: () => invoke<void>("chat_cancel"),
+    invoke<{ persona: string; personaName: string; messages: Message[]; live: ChatSnapshot }>("chat_history", { before, limit }),
+  draftGet: (persona: string) => invoke<Draft>("draft_get", { persona }),
+  draftPut: (persona: string, draft: Draft) => invoke<[boolean, Draft]>("draft_put", { persona, draft }),
+  draftImage: (persona: string, key: string) => invoke<string | null>("draft_image", { persona, key }),
+  conversationSwitch: (persona: string, version: number) => invoke<void>("conversation_switch", { persona, version }),
+  chatSend: (persona: string, version: number) => invoke<void>("chat_send", { persona, version }),
+  chatCancel: (persona: string, requestId: number) => invoke<void>("chat_cancel", { persona, requestId }),
+  chatRestore: (persona: string, userId: number) => invoke<void>("chat_restore", { persona, userId }),
+  approvalDiff: (id: number) => invoke<string>("approval_diff", { id }),
+  pendingApprovals: () => invoke<ApprovalRequest[]>("pending_approvals"),
   toolApprove: (id: number, decision: "allow" | "allowTurn" | "deny") => invoke<void>("tool_approve", { id, decision }),
   chatClear: (persona: string) => invoke<void>("chat_clear", { persona }),
   attachmentImage: (file: string) => invoke<ArrayBuffer>("attachment_image", { file }),
@@ -450,8 +525,8 @@ export const api = {
   modelSetupDismiss: () => invoke<void>("model_setup_dismiss"),
   modelSetupSave: (provider: Provider, key: string) => invoke<string>("model_setup_save", { provider, key }),
   openLink: (url: string) => invoke<void>("open_link", { url }),
-  relationGet: () => invoke<RelationView>("relation_get"),
-  relationSet: (v: RelationValues, reset = false) => invoke<void>("relation_set", { ...v, reset }),
+  relationGet: (persona: string) => invoke<RelationView>("relation_get", { persona }),
+  relationSet: (persona: string, v: RelationValues, reset = false) => invoke<void>("relation_set", { persona, ...v, reset }),
   bubbleOpen: (mode: "input" | "speak") => invoke<void>("bubble_open", { mode }),
   bubbleClose: () => invoke<void>("bubble_close"),
   bubbleResize: (width: number, height: number) => invoke<void>("bubble_resize", { width, height }),
@@ -470,7 +545,7 @@ export const api = {
   voiceStart: () => invoke<void>("voice_start"),
   voiceStop: (send?: boolean) => invoke<string>("voice_stop", { send }),
   voiceCancel: () => invoke<void>("voice_cancel"),
-  openSettings: () => invoke<void>("open_settings"),
+  openSettings: (tab?: string) => invoke<void>("open_settings", { tab }),
 };
 
 export function errorText(e: unknown): string {

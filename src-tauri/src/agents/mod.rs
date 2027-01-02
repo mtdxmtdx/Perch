@@ -8,7 +8,7 @@ mod server;
 
 use crate::config::AgentsParams;
 use crate::llm::{self, ChatMessage, Endpoint};
-use crate::{windows, AppState};
+use crate::AppState;
 use install::HookState;
 use model::{Agent, Hub, Report, Status};
 use serde::Serialize;
@@ -23,8 +23,6 @@ pub struct AgentRuntime {
     /// 实际监听的端口（配置的端口被占用时会往后挪）
     port: Mutex<Option<u16>>,
     token: Mutex<String>,
-    /// 首次启动的接入询问，用户回答前一直留着（气泡重新打开时还能看到）
-    offer: Mutex<Option<Vec<OfferItem>>>,
 }
 
 /// 校验令牌：首次运行时随机生成，存在数据目录里
@@ -333,6 +331,7 @@ pub fn set_enabled(app: &AppHandle, agent: Agent, on: bool) -> Result<(), String
     }
     crate::config::save(&cfg);
     drop(cfg);
+    let _ = app.emit("settings-changed", ());
     if !on {
         // 关掉后清掉这个工具的会话
         state.agents.hub.lock().unwrap().sessions.retain(|(a, _), _| *a != agent);
@@ -368,9 +367,8 @@ fn startup_check(app: &AppHandle) {
         .map(|a| a.name)
         .collect();
     if !broken.is_empty() {
-        say(app, "Agent 接入需要修复", &format!("{} 的接入需要修复，去 设置 → Agent 接入 点一下「修复」吧", broken.join("、")), false);
+        say(app, "Agent 接入需要修复", &format!("{} 的接入需要修复，去 设置 → 工具与集成 → 编程助手 点一下「修复」吧", broken.join("、")), false);
     }
-    offer_onboarding(app);
 }
 
 /// 改名后的第一次启动：已开启的接入按新名字重写（令牌头、DSH 插件名都变了），再告诉用户
@@ -380,7 +378,7 @@ fn after_rename(app: &AppHandle) {
     if p.claude_code || p.codex || p.dsh {
         match repair(app) {
             Ok(()) => notes.push("各 agent 的接入也换成了新名字。".into()),
-            Err(e) => notes.push(format!("有的接入没更新成功，去 设置 → Agent 接入 点「修复」：{e}")),
+            Err(e) => notes.push(format!("有的接入没更新成功，去 设置 → 工具与集成 → 编程助手 点「修复」：{e}")),
         }
         if p.codex {
             notes.push("Codex 需要在 /hooks 里重新信任一次。".into());
@@ -389,11 +387,10 @@ fn after_rename(app: &AppHandle) {
             notes.push("DeepSeek Harness 重启后生效。".into());
         }
     }
-    offer_onboarding(app);
     say(app, "Perch", &notes.join(""), false);
 }
 
-// ---------- 首次启动的接入询问 ----------
+// ---------- 设置页按需选择接入 ----------
 
 /// 询问卡片里的一项
 #[derive(Serialize, Clone, Debug)]
@@ -415,7 +412,7 @@ pub struct OnboardResult {
 }
 
 /// 本机装了、但还没接入的 agent
-fn offer_candidates(app: &AppHandle) -> Vec<OfferItem> {
+pub fn offer_candidates(app: &AppHandle) -> Vec<OfferItem> {
     overview(app)
         .agents
         .into_iter()
@@ -443,49 +440,8 @@ fn mark_onboarded(app: &AppHandle) {
     }
 }
 
-/// 第一次启动时问一次要不要接入；什么都没检测到就直接记为问过
-fn offer_onboarding(app: &AppHandle) {
-    if params(app).onboarded {
-        return;
-    }
-    let items = offer_candidates(app);
-    if items.is_empty() {
-        mark_onboarded(app);
-        return;
-    }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        // 等桌宠出现（全屏时先不问）；最多等 30 分钟，这次没问成就下次启动再问
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let visible = |app: &AppHandle| {
-            let s = app.state::<AppState>();
-            let s = s.shared.lock().unwrap();
-            s.ready && !s.pet_hidden
-        };
-        let mut waited = 0;
-        while !visible(&app) {
-            if waited >= 30 * 60 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            waited += 5;
-        }
-        *app.state::<AppState>().agents.offer.lock().unwrap() = Some(items.clone());
-        let bubble_open = app.state::<AppState>().shared.lock().unwrap().bubble_visible;
-        if !bubble_open {
-            windows::open_bubble(&app, "speak");
-        }
-        let _ = app.emit_to(windows::BUBBLE, "agent-offer", items);
-    });
-}
-
-pub fn offer_pending(app: &AppHandle) -> Option<Vec<OfferItem>> {
-    app.state::<AppState>().agents.offer.lock().unwrap().clone()
-}
-
 /// 用户回答了询问：记为问过，接入选中的（逐个尝试，失败的带上原因）
 pub fn onboard(app: &AppHandle, agents: &[Agent]) -> Vec<OnboardResult> {
-    *app.state::<AppState>().agents.offer.lock().unwrap() = None;
     mark_onboarded(app);
     agents
         .iter()

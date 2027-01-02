@@ -38,7 +38,7 @@ export function ModelSetup({ onPendingChange, onFinished }: { onPendingChange: (
       await api.modelSetupSave(providerFrom(preset, ""), usesCli ? "" : key);
       setOpen(false);
       setKey("");
-      onFinished(`接好啦（${preset.label}）！现在可以跟我聊天了～模型名、推理强度这些以后可以在 设置 → 模型 里改。`);
+      onFinished(`接好啦（${preset.label}）！现在可以跟我聊天了～模型名、推理强度这些以后可以在 设置 → 对话与模型 里改。`);
     } catch (e) {
       setErr(errorText(e));
     } finally {
@@ -49,7 +49,7 @@ export function ModelSetup({ onPendingChange, onFinished }: { onPendingChange: (
   const later = () => {
     void api.modelSetupDismiss();
     setOpen(false);
-    onFinished("好的～想聊天的时候，在 设置 → 模型 里添加一个就行。");
+    onFinished("好的～想聊天的时候，在 设置 → 对话与模型 里添加一个就行。");
   };
 
   return (
@@ -88,7 +88,7 @@ export function ModelSetup({ onPendingChange, onFinished }: { onPendingChange: (
           </>
         )}
         {usesCli ? "如需指定 agy.exe 路径或模型，请打开" : "Key 只存在 Windows 凭据管理器里。更多服务商见"}
-        <button className="link" onClick={() => void api.openSettings()}>
+        <button className="link" onClick={() => void api.openSettings("models")}>
           设置
         </button>。
       </div>
