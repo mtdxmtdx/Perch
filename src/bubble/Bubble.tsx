@@ -3,28 +3,36 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "../shared/api";
 import { useChat } from "../shared/useChat";
-import { fromPaste, fromPaths, pickFiles, useAttachments } from "../shared/attach";
+import { Composer, useComposer } from "../shared/Composer";
+import { Icon } from "../shared/Icon";
 import { ToolLines } from "../shared/ToolLines";
 import { ApprovalDialog } from "../chat/ApprovalDialog";
-import { AgentOffer } from "./AgentOffer";
 import { ModelSetup } from "./ModelSetup";
-import { useVoice } from "../shared/useVoice";
+import bird from "../../src-tauri/icons/64x64.png";
 import "./bubble.css";
 
 /** 气泡里的小缩略图，点了打开聊天窗口看大图 */
-function MiniThumb({ file, title }: { file: string; title: string }) {
+function MiniThumb({ file, title, open }: { file: string; title: string; open: () => void }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let u: string | null = null;
-    void api.attachmentImage(file).then((buf) => {
-      u = URL.createObjectURL(new Blob([buf]));
-      setUrl(u);
-    });
+    let disposed = false;
+    void api
+      .attachmentImage(file)
+      .then((buf) => {
+        if (disposed) return;
+        u = URL.createObjectURL(new Blob([buf]));
+        setUrl(u);
+      })
+      .catch(() => setUrl(null));
     return () => {
+      disposed = true;
       if (u) URL.revokeObjectURL(u);
     };
   }, [file]);
-  return url ? <img className="mini-thumb" src={url} alt={title} title={`${title}（点击在聊天窗口查看）`} onClick={() => void api.openChat()} /> : null;
+  return url ? (
+    <img className="mini-thumb" src={url} alt={title} title={`${title}（点击在聊天窗口查看）`} onClick={open} />
+  ) : null;
 }
 
 const WIDTH = 320;
@@ -37,46 +45,43 @@ interface Anchor {
 
 export function Bubble() {
   const chat = useChat(20);
-  const atts = useAttachments();
+  const composer = useComposer(chat, true);
   const [mode, setMode] = useState<"input" | "speak">("input");
   const [anchor, setAnchor] = useState<Anchor>({ placement: "above", tailRatio: 0.5 });
-  const [text, setText] = useState("");
-  // 录音时在输入框里实时预览识别结果
-  const voice = useVoice({ text, setText });
+
   const [sessionFrom, setSessionFrom] = useState(Number.MAX_SAFE_INTEGER);
-  const [maxChars, setMaxChars] = useState(160);
+  const maxChars = chat.settings?.bubbleChars ?? 160;
   // 桌宠主动说的话（agent 汇报等）
   const [said, setSaid] = useState<string | null>(null);
   const [hover, setHover] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const inputRef = composer.input;
   const replyRef = useRef<HTMLDivElement>(null);
   // 打开文件对话框时气泡会失焦，这段时间不要自动关闭
-  const suppressBlur = useRef(false);
+  const suppressBlur = composer.protectFocus;
   // 有待确认的修改时，点别处也不收起气泡
   const approvalPending = useRef(false);
   const onPendingChange = useCallback((p: boolean) => {
     approvalPending.current = p;
+    setConfirming(p);
   }, []);
-  // 接入询问还没回答时同样不收起
-  const offerPending = useRef(false);
-  const [offerOpen, setOfferOpen] = useState(false);
-  const onOfferPending = useCallback((p: boolean) => {
-    offerPending.current = p;
-    setOfferOpen(p);
-  }, []);
-  // 新用户引导（接模型）还没回答时也不收起；它在的时候先不问 agent 接入
+  // 首次连接模型时不因切换焦点丢掉配置。
   const setupPending = useRef(false);
   const [setupOpen, setSetupOpen] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const readingAloud = useRef(false);
   const saidAt = useRef(0);
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    setSaid(null);
+    setSessionFrom(Date.now() / 1000 - 1);
+  }, [chat.settings?.activePersona]);
   const onSetupPending = useCallback((p: boolean) => {
     setupPending.current = p;
     setSetupOpen(p);
   }, []);
 
   useEffect(() => {
-    void api.settingsGet().then((s) => setMaxChars(s.chat.bubble_chars));
     const subs = Promise.all([
       listen<"input" | "speak">("bubble-mode", (e) => {
         setMode(e.payload);
@@ -92,11 +97,19 @@ export function Bubble() {
         saidAt.current = Date.now();
         setSaid(e.payload);
       }),
-      listen<boolean>("tts-speaking", (e) => setSpeaking(e.payload)),
-      listen<string[]>("bubble-attach", (e) => atts.add(fromPaths(e.payload))),
-      listen("settings-changed", () => void api.settingsGet().then((s) => setMaxChars(s.chat.bubble_chars))),
+      listen<boolean>("tts-speaking", (e) => {
+        readingAloud.current = e.payload;
+        setSpeaking(e.payload);
+      }),
       getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-        if (!focused && !suppressBlur.current && !approvalPending.current && !offerPending.current && !setupPending.current) void api.bubbleClose();
+        if (
+          !focused &&
+          !readingAloud.current &&
+          !suppressBlur.current &&
+          !approvalPending.current &&
+          !setupPending.current
+        )
+          void api.bubbleClose();
       }),
     ]);
     return () => void subs.then((fns) => fns.forEach((f) => f()));
@@ -116,11 +129,16 @@ export function Bubble() {
 
   // 桌宠主动说的话也会记进对话，但它已经显示在上面的"说的话"里了，不要再当回复显示一遍
   const lastReply = useMemo(
-    () => [...chat.messages].reverse().find((m) => m.role === "assistant" && m.createdAt >= sessionFrom && m.display !== said) ?? null,
+    () =>
+      [...chat.messages]
+        .reverse()
+        .find((m) => m.role === "assistant" && m.createdAt >= sessionFrom && m.display !== said) ?? null,
     [chat.messages, sessionFrom, said],
   );
-  const reply = chat.streaming !== null ? chat.streaming || (chat.tools.length ? null : "…") : lastReply?.display ?? null;
-  const images = chat.streaming === null ? (lastReply?.attachments ?? []).filter((a) => a.kind === "image" && a.file) : [];
+  const reply =
+    chat.streaming !== null ? chat.streaming || (chat.tools.length ? null : "…") : (lastReply?.display ?? null);
+  const images =
+    chat.streaming === null ? (lastReply?.attachments ?? []).filter((a) => a.kind === "image" && a.file) : [];
 
   const shown = reply && reply.length > maxChars ? reply.slice(0, maxChars) + "…" : reply;
 
@@ -133,38 +151,33 @@ export function Bubble() {
 
   // 说话模式：至少显示 8 秒后自动收起。朗读没结束、鼠标停在气泡上或接入询问还没回答时不收；读完再留 2 秒
   useEffect(() => {
-    if (mode !== "speak" || !said || hover || offerOpen || setupOpen || speaking) return;
+    if (mode !== "speak" || !said || hover || setupOpen || confirming || speaking) return;
     const t = setTimeout(() => void api.bubbleClose(), Math.max(2000, saidAt.current + 8000 - Date.now()));
     return () => clearTimeout(t);
-  }, [mode, said, hover, offerOpen, setupOpen, speaking]);
-
-  const submit = async () => {
-    if (chat.busy || (!text.trim() && atts.items.length === 0)) return;
-    const payload = atts.items.map((a) => a.input);
-    const t = text;
-    setText("");
-    atts.clear();
-    const ok = await chat.send(t, payload);
-    if (!ok) setText(t);
-  };
-
-  const attach = async () => {
-    suppressBlur.current = true;
-    try {
-      atts.add(await pickFiles());
-    } finally {
-      suppressBlur.current = false;
-      inputRef.current?.focus();
-    }
-  };
+  }, [mode, said, hover, setupOpen, confirming, speaking]);
 
   return (
-    <div className={`bubble-wrap ${anchor.placement}`} ref={wrapRef} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
-      <div className={`bubble ${atts.dragging ? "dragging" : ""}`}>
+    <div
+      className={`bubble-wrap ${anchor.placement}`}
+      ref={wrapRef}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+    >
+      <div className={`bubble ${composer.dragging ? "dragging" : ""}`}>
         <div className="bubble-head">
-          <span className="muted">{chat.persona?.name ?? ""}</span>
-          <button className="icon" title="展开成聊天窗口" onClick={() => void api.openChat()}>
-            ⤢
+          <img className="avatar" src={bird} alt="" />
+          <strong>{chat.persona?.name}</strong>
+          <button
+            className="icon"
+            title="展开成聊天窗口"
+            aria-label="展开成聊天窗口"
+            disabled={composer.transferring || composer.reading}
+            onClick={() => void composer.transfer()}
+          >
+            <Icon name="expand" />
+          </button>
+          <button className="icon" title="收起" aria-label="收起" onClick={() => void api.bubbleClose()}>
+            <Icon name="close" />
           </button>
         </div>
 
@@ -176,8 +189,24 @@ export function Bubble() {
               if (mode === "speak") void api.bubbleOpen("input");
             }}
           >
-            <span>{said}</span>
-            <button className="icon" title="知道了" onClick={(e) => { e.stopPropagation(); setSaid(null); if (mode === "speak") void api.bubbleClose(); }}>
+            <span
+              role={mode === "speak" ? "button" : undefined}
+              tabIndex={mode === "speak" ? 0 : undefined}
+              onKeyDown={(e) => {
+                if (mode === "speak" && e.key === "Enter") void api.bubbleOpen("input");
+              }}
+            >
+              {said}
+            </span>
+            <button
+              className="icon"
+              title="知道了"
+              onClick={(e) => {
+                e.stopPropagation();
+                setSaid(null);
+                if (mode === "speak") void api.bubbleClose();
+              }}
+            >
               ×
             </button>
           </div>
@@ -186,7 +215,10 @@ export function Bubble() {
           <div ref={replyRef} className={`bubble-reply ${chat.streaming !== null ? "streaming" : ""}`}>
             {shown}
             {truncated && (
-              <button className="link" onClick={() => void api.openChat()}>
+              <button
+                className="link"
+                onClick={() => void composer.transfer(chat.own ? undefined : lastReply?.id)}
+              >
                 展开看全文
               </button>
             )}
@@ -196,86 +228,23 @@ export function Bubble() {
         {images.length > 0 && (
           <div className="mini-thumbs">
             {images.map((a) => (
-              <MiniThumb key={a.file!} file={a.file!} title={a.name} />
+              <MiniThumb
+                key={a.file!}
+                file={a.file!}
+                title={a.name}
+                open={() => void composer.transfer(lastReply?.id)}
+              />
             ))}
           </div>
         )}
-        <ApprovalDialog inline onPendingChange={onPendingChange} />
+        <ApprovalDialog
+          owner={chat.active}
+          inline
+          onPendingChange={onPendingChange}
+          onExpand={() => void composer.transfer()}
+        />
         <ModelSetup onPendingChange={onSetupPending} onFinished={setSaid} />
-        {!setupOpen && <AgentOffer onPendingChange={onOfferPending} onFinished={setSaid} />}
-        {/* 没配模型的报错由引导卡片代替 */}
-        {chat.error && !setupOpen && <div className="error">{chat.error}</div>}
-        {voice.state === "recording" && (
-          <div className="voice-status">
-            <span className="dot" />
-            <span>正在听…</span>
-            <span className="meter">
-              <span style={{ width: `${Math.round(voice.level * 100)}%` }} />
-            </span>
-            <span className="muted small">松开结束 · Esc 取消</span>
-          </div>
-        )}
-        {voice.state === "recognizing" && <div className="voice-status muted">识别中…</div>}
-        {voice.heard && voice.state === "idle" && <div className="voice-heard muted">🎤 {voice.heard}</div>}
-        {voice.error && <div className="error">{voice.error}</div>}
-
-        {mode === "input" && (
-          <>
-            {atts.items.length > 0 && (
-              <div className="chips">
-                {atts.items.map((a) => (
-                  <span className="chip" key={a.key} title={a.label}>
-                    <span>{a.preview ? "🖼 " : "📄 "}{a.label}</span>
-                    <button onClick={() => atts.remove(a.key)}>×</button>
-                  </span>
-                ))}
-              </div>
-            )}
-            <div className="bubble-input">
-              <textarea
-                ref={inputRef}
-                rows={1}
-                value={text}
-                placeholder={chat.busy ? "等它说完…" : "说点什么…（/draw 描述 画图，@帮助 看命令）"}
-                onChange={(e) => setText(e.target.value)}
-                onPaste={async (e) => {
-                  const imgs = await fromPaste(e);
-                  if (imgs.length) atts.add(imgs);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void submit();
-                  } else if (e.key === "Escape") {
-                    if (voice.state === "recording") voice.cancel();
-                    else void api.bubbleClose();
-                  }
-                }}
-              />
-              {chat.busy ? (
-                <button className="icon" title="停止" onClick={() => void chat.cancel()}>
-                  ■
-                </button>
-              ) : (
-                <>
-                  {voice.enabled && (
-                    <button
-                      className={`icon mic ${voice.state === "recording" ? "on" : ""}`}
-                      title="按住说话，松开识别"
-                      disabled={voice.state === "recognizing"}
-                      {...voice.holdProps}
-                    >
-                      🎤
-                    </button>
-                  )}
-                  <button className="icon" title="添加图片或文件（也可以直接拖进来、粘贴图片）" onClick={() => void attach()}>
-                    📎
-                  </button>
-                </>
-              )}
-            </div>
-          </>
-        )}
+        {!setupOpen && <Composer state={composer} visible={mode === "input"} />}
       </div>
       {anchor.placement === "above" && (
         <div className="bubble-tail" style={{ left: `calc(${anchor.tailRatio * 100}% - ${TAIL}px)` }} />

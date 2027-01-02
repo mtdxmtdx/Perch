@@ -86,6 +86,7 @@ fn show_and_focus(w: &WebviewWindow) {
     let _ = w.show();
     let _ = w.unminimize();
     let _ = w.set_focus();
+    let _ = w.emit_to(w.label(), "surface-visible", true);
 }
 
 /// mode："input" 弹出输入气泡；"speak" 桌宠主动说话（不抢焦点）
@@ -151,10 +152,37 @@ pub fn say(app: &AppHandle, text: &str) {
 }
 
 pub fn open_chat(app: &AppHandle) {
-    close_bubble(app);
     if let Some(w) = app.get_webview_window(CHAT) {
         show_and_focus(&w);
+        if w.is_visible().unwrap_or(false) {
+            close_bubble(app);
+        }
     }
+}
+
+/// 目标 WebView 确认已载入同一版草稿后才调用。先显示并聚焦成功，再隐藏来源。
+#[tauri::command]
+pub fn conversation_switch(app: AppHandle, window: WebviewWindow, persona: String, version: u64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let target = match window.label() {
+        CHAT => BUBBLE,
+        BUBBLE => CHAT,
+        _ => return Err("该窗口不能切换对话".into()),
+    };
+    if state.config.lock().unwrap().active_persona().id != persona || state.drafts.get(&persona).version != version {
+        return Err("对话已更新，请核对后重试".into());
+    }
+    let next = app.get_webview_window(target).ok_or("目标窗口不可用")?;
+    next.show().and_then(|_| next.unminimize()).and_then(|_| next.set_focus()).map_err(|e| e.to_string())?;
+    if target == BUBBLE {
+        open_bubble(&app, "input");
+        window.hide().map_err(|e| e.to_string())?;
+        let _ = app.emit_to(CHAT, "surface-visible", false);
+    } else {
+        let _ = app.emit_to(CHAT, "surface-visible", true);
+        close_bubble(&app);
+    }
+    Ok(())
 }
 
 pub fn open_settings(app: &AppHandle) {
@@ -167,6 +195,25 @@ pub fn open_settings(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::{place_bubble, place_status};
+
+    #[test]
+    fn placement_stays_inside_both_work_areas_at_common_scales() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (left, top, right, bottom) in [(-1080, -500, 0, 1380), (0, 0, 2560, 1400)] {
+                let work = (left, top, right, bottom);
+                let width = (320.0 * scale) as i32;
+                let height = (330.0 * scale) as i32;
+                for x in [left, right - 144] {
+                    for y in [top, bottom - 156] {
+                        let ((bx, by), _) = place_bubble((x, y, 144, 156), (x + 72) as f64, y as f64, (width, height), work);
+                        assert!(bx >= left && by >= top && bx + width <= right && by + height <= bottom);
+                        let ((sx, sy), _) = place_status((x + 72) as f64, y as f64, (y + 156) as f64, 45.0, (width, 80), work, false);
+                        assert!(sx >= left && sy >= top && sx + width <= right && sy + 80 <= bottom);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn status_sits_beside_the_body_and_flips_at_the_edge() {

@@ -98,7 +98,7 @@ pub fn canonical_allowed(dirs: &[String]) -> Vec<PathBuf> {
 /// must_exist=false 时允许路径还不存在（新建文件），但已存在的最近祖先必须在白名单内。
 pub fn resolve(path: &str, allowed: &[PathBuf], must_exist: bool) -> Result<PathBuf, String> {
     if allowed.is_empty() {
-        return Err("用户还没有设置允许访问的目录（设置 → 工具）".into());
+        return Err("用户还没有设置允许访问的目录（设置 → 工具与集成 → 文件与生图）".into());
     }
     let raw = PathBuf::from(path.trim());
     let joined = if raw.is_absolute() { raw } else { allowed[0].join(raw) };
@@ -210,20 +210,28 @@ pub struct Change {
 }
 
 impl Change {
-    pub fn diff(&self) -> String {
+    pub fn full_diff(&self) -> String {
         let old = self.old.as_deref().unwrap_or("");
         let name = display(&self.path);
-        let d = similar::TextDiff::from_lines(old, &self.new)
+        similar::TextDiff::from_lines(old, &self.new)
             .unified_diff()
             .context_radius(3)
             .header(if self.old.is_some() { &name } else { "/dev/null" }, &name)
-            .to_string();
+            .to_string()
+    }
+
+    pub fn preview_diff(d: &str) -> String {
         if d.chars().count() > MAX_DIFF_CHARS {
             let cut: String = d.chars().take(MAX_DIFF_CHARS).collect();
             format!("{cut}\n……（diff 太长，只显示前 {MAX_DIFF_CHARS} 字）")
         } else {
-            d
+            d.to_owned()
         }
+    }
+
+    #[cfg(test)]
+    fn diff(&self) -> String {
+        Self::preview_diff(&self.full_diff())
     }
 
     /// (新增行数, 删除行数)
@@ -412,6 +420,7 @@ mod tests {
         let c = plan_write(&allowed[0].join("big.txt"), &big).unwrap();
         let d = c.diff();
         assert!(d.contains("diff 太长"));
+        assert!(c.full_diff().chars().count() > MAX_DIFF_CHARS);
         assert!(d.chars().count() < MAX_DIFF_CHARS + 100);
         assert_eq!(c.stats(), (5000, 0));
         let _ = std::fs::remove_dir_all(root);

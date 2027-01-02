@@ -1,100 +1,182 @@
-// 气泡和聊天窗口共用的对话状态：历史消息 + 正在生成的回复。
-// 两个窗口都监听同一个 chat-event，所以在哪边发消息另一边都会同步。
-
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { api, errorText, type AttachmentIn, type ChatEvent, type Message, type ToolLine } from "./api";
+import { api, errorText, type ChatEvent, type Message, type ConversationProfile } from "./api";
+
+type History = Awaited<ReturnType<typeof api.chatHistory>>;
+
+function append(messages: Message[], message: Message) {
+  return messages.some((m) => m.id === message.id) ? messages : [...messages, message];
+}
+
+function applyEvent(history: History, event: ChatEvent): History {
+  if (event.seq <= history.live.seq) return history;
+  const live = { ...history.live, seq: event.seq };
+  const here = event.persona === history.persona;
+  let messages = history.messages;
+  if (event.type === "added") {
+    if (here) messages = append(messages, event.message);
+  } else if (event.type === "begin") {
+    if (here) live.failure = null;
+    live.active = {
+      id: event.requestId!,
+      persona: event.persona,
+      name: event.name,
+      userId: null,
+      text: "",
+      tools: [],
+    };
+  } else if (live.active && live.active.id === event.requestId && live.active.persona === event.persona) {
+    const active = { ...live.active };
+    live.active = active;
+    switch (event.type) {
+      case "user":
+        active.userId = event.message.id;
+        if (here) messages = append(messages, event.message);
+        break;
+      case "delta":
+        active.text += event.text;
+        break;
+      case "tool":
+        active.tools = active.tools.some((t) => t.id === event.id)
+          ? active.tools.map((t) => (t.id === event.id ? event : t))
+          : [...active.tools, event];
+        break;
+      case "done":
+        if (here) messages = append(messages, event.message);
+        active.text = "";
+        active.tools = [];
+        break;
+      case "finish":
+        if (here && event.error) live.failure = { userId: active.userId, error: event.error };
+        live.active = null;
+        break;
+    }
+  }
+  return { ...history, live, messages };
+}
 
 export function useChat(pageSize = 50) {
-  const [persona, setPersona] = useState<{ id: string; name: string } | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [streaming, setStreaming] = useState<string | null>(null);
-  // 正在进行的这一轮里的工具调用
-  const [tools, setTools] = useState<ToolLine[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [settings, setSettings] = useState<ConversationProfile>();
+  const [history, setHistory] = useState<History>();
   const [hasMore, setHasMore] = useState(false);
-  const personaRef = useRef<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const profileRequest = useRef(0);
+  const generation = useRef(0);
+  const pending = useRef<ChatEvent[] | null>([]);
+  const current = useRef("");
+  const paging = useRef(false);
 
   const reload = useCallback(async () => {
-    const h = await api.chatHistory(undefined, pageSize);
-    personaRef.current = h.persona;
-    setPersona({ id: h.persona, name: h.personaName });
-    setMessages(h.messages);
-    setHasMore(h.messages.length >= pageSize);
-    setStreaming(null);
+    const ticket = ++generation.current;
+    const queue: ChatEvent[] = [];
+    pending.current = queue;
+    try {
+      const result = await api.chatHistory(undefined, pageSize);
+      if (generation.current !== ticket) return;
+      current.current = result.persona;
+      setHistory(queue.reduce(applyEvent, result));
+      setHasMore(result.messages.length === pageSize);
+      setLoadError(null);
+      setError(null);
+    } catch (reason) {
+      if (generation.current !== ticket) return;
+      setHistory((previous) => previous && queue.reduce(applyEvent, previous));
+      setLoadError(errorText(reason));
+    } finally {
+      if (generation.current === ticket) pending.current = null;
+    }
   }, [pageSize]);
 
-  const loadMore = useCallback(async () => {
-    const first = messages[0];
-    if (!first) return;
-    const h = await api.chatHistory(first.id, pageSize);
-    setMessages((m) => [...h.messages, ...m]);
-    setHasMore(h.messages.length >= pageSize);
-  }, [messages, pageSize]);
-
-  useEffect(() => {
-    void reload();
-    const subs = Promise.all([
-      listen<ChatEvent>("chat-event", ({ payload: ev }) => {
-        if (ev.persona !== personaRef.current) return;
-        switch (ev.type) {
-          case "user":
-            setError(null);
-            setMessages((m) => [...m, ev.message]);
-            break;
-          case "start":
-            setBusy(true);
-            setStreaming("");
-            setTools([]);
-            break;
-          case "tool":
-            setTools((t) => {
-              const line = { id: ev.id, title: ev.title, status: ev.status, detail: ev.detail };
-              return t.some((x) => x.id === ev.id) ? t.map((x) => (x.id === ev.id ? line : x)) : [...t, line];
-            });
-            break;
-          case "delta":
-            setStreaming((s) => (s ?? "") + ev.text);
-            break;
-          case "added":
-            // 桌宠主动说的话
-            setMessages((m) => [...m, ev.message]);
-            break;
-          case "done":
-            setMessages((m) => [...m, ev.message]);
-            setStreaming(null);
-            setTools([]);
-            setBusy(false);
-            break;
-          case "error":
-            setStreaming(null);
-            setTools([]);
-            setBusy(false);
-            setError(ev.error);
-            break;
-        }
-      }),
-      listen("settings-changed", () => void reload()),
-      listen("chat-cleared", () => void reload()),
-    ]);
-    return () => void subs.then((fns) => fns.forEach((f) => f()));
+  const refresh = useCallback(async (force = false) => {
+    const ticket = ++profileRequest.current;
+    try {
+      const result = await api.conversationProfile();
+      if (ticket !== profileRequest.current) return;
+      setSettings(result);
+      if (force || result.activePersona !== current.current || pending.current) await reload();
+    } catch (reason) {
+      if (ticket === profileRequest.current) setLoadError(errorText(reason));
+    }
   }, [reload]);
 
-  const send = useCallback(async (text: string, attachments: AttachmentIn[]) => {
-    setError(null);
-    setBusy(true);
-    try {
-      await api.chatSend(text, attachments);
-      return true;
-    } catch (e) {
-      // 发送前就失败的（没配模型、附件读不了）不会有 error 事件，在这里显示
-      setError(errorText(e));
-      return false;
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  useEffect(() => {
+    let disposed = false;
+    const subscriptions = Promise.all([
+      listen<ChatEvent>("chat-event", ({ payload }) => {
+        if (payload.type === "begin" && payload.persona === current.current) setError(null);
+        if (pending.current) pending.current.push(payload);
+        else setHistory((old) => old && applyEvent(old, payload));
+      }),
+      listen("settings-changed", () => void refresh()),
+      listen<string>("chat-cleared", (e) => {
+        if (e.payload !== current.current) return;
+        setHistory(undefined);
+        setHasMore(false);
+        void reload();
+      }),
+    ]);
+    void subscriptions.then(() => {
+      if (!disposed) void refresh();
+    }).catch((e) => setError(errorText(e)));
+    return () => {
+      disposed = true;
+      profileRequest.current++;
+      generation.current++;
+      void subscriptions.then((fns) => fns.forEach((fn) => fn()));
+    };
+  }, [refresh, reload]);
 
-  return { persona, messages, streaming, tools, busy, error, setError, hasMore, loadMore, send, cancel: api.chatCancel, reload };
+  const loadMore = async () => {
+    const first = history?.messages[0];
+    if (!first || paging.current) return;
+    const ticket = generation.current;
+    paging.current = true;
+    try {
+      const older = await api.chatHistory(first.id, pageSize);
+      if (ticket !== generation.current || older.persona !== first.persona) return;
+      setHistory((h) =>
+        h && h.messages[0]?.id === first.id ? { ...h, messages: [...older.messages, ...h.messages] } : h,
+      );
+      setHasMore(older.messages.length === pageSize);
+    } catch (reason) {
+      if (ticket === generation.current) setError(errorText(reason));
+    } finally {
+      paging.current = false;
+    }
+  };
+
+  const persona = settings?.personas.find((p) => p.id === history?.persona && p.id === settings.activePersona);
+  const active = history?.live.active;
+  const own = active?.persona === persona?.id ? active : null;
+  const failure = persona ? history?.live.failure : null;
+  const restore = async () => {
+    if (!persona || !failure?.userId) return;
+    try {
+      await api.chatRestore(persona.id, failure.userId);
+      if (current.current === persona.id) setError(null);
+    } catch (reason) {
+      if (current.current === persona.id) setError(errorText(reason));
+    }
+  };
+  return {
+    persona,
+    settings,
+    messages: persona ? (history?.messages ?? []) : [],
+    active,
+    own,
+    failure,
+    streaming: own?.text ?? null,
+    tools: own?.tools ?? [],
+    busy: !!active,
+    error,
+    setError,
+    loadError,
+    retryLoad: () => refresh(true),
+    hasMore,
+    loadMore,
+    restore,
+  };
 }
+
+export type Chat = ReturnType<typeof useChat>;

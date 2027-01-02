@@ -26,6 +26,30 @@ pub enum AttachmentIn {
     ImageData { name: String, mime: String, data: String },
 }
 
+/// 只有本轮新生成的附件副本可在发送前失败时回收。永远不处理用户提供的原文件路径。
+#[derive(Default)]
+pub struct UnsentImages(Vec<PathBuf>);
+
+impl UnsentImages {
+    pub fn track(&mut self, meta: &AttachmentMeta) {
+        if let Some(name) = meta.file.as_deref().filter(|name| !name.contains(['/', '\\', ':']) && !name.contains("..")) {
+            self.0.push(attachments_dir().join(name));
+        }
+    }
+
+    pub fn commit(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for UnsentImages {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 pub struct Processed {
     pub meta: AttachmentMeta,
     /// 文件内容，拼进发给模型的文字

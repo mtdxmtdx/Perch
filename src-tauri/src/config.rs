@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub struct Config {
     /// 当前皮肤：皮肤目录的绝对路径，或内置皮肤的 id；为空时用内置的栖栖
     pub skin: Option<String>,
+    pub theme: Option<String>,
     /// 已做过"内置栖栖"上线时的迁移（老用户保留原来看到的皮肤）
     pub builtin_skin_migrated: bool,
     /// 已经问过要不要接对话模型（新用户引导），回答过就不再主动问
@@ -178,18 +179,12 @@ pub struct AwarenessParams {
 }
 
 /// 主动看屏：进程名（不带 .exe）与可选的本地标题关键字
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct VisionProcessRule {
     pub process: String,
     #[serde(default)]
     pub title_keyword: Option<String>,
-}
-
-impl Default for VisionProcessRule {
-    fn default() -> Self {
-        Self { process: String::new(), title_keyword: None }
-    }
 }
 
 impl Default for AwarenessParams {
@@ -440,17 +435,11 @@ pub struct Roles {
     pub tts: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DialogPair {
     pub user: String,
     pub assistant: String,
-}
-
-impl Default for DialogPair {
-    fn default() -> Self {
-        Self { user: String::new(), assistant: String::new() }
-    }
 }
 
 /// 人格，字段参考 AstrBot
@@ -578,6 +567,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             skin: None,
+            theme: None,
             builtin_skin_migrated: false,
             model_onboarded: false,
             scale: 0.75,
@@ -836,18 +826,18 @@ pub fn load() -> Config {
     cfg
 }
 
-pub fn save(cfg: &Config) {
+pub fn try_save(cfg: &Config) -> Result<(), String> {
     let path = config_path();
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    match serde_json::to_string_pretty(cfg) {
-        Ok(s) => {
-            if let Err(e) = std::fs::write(&path, s) {
-                log::warn!("保存配置失败: {e}");
-            }
-        }
-        Err(e) => log::warn!("序列化配置失败: {e}"),
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| format!("保存配置失败：{e}"))
+}
+
+pub fn save(cfg: &Config) {
+    if let Err(error) = try_save(cfg) {
+        log::warn!("{error}");
     }
 }
 

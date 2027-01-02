@@ -106,7 +106,7 @@ pub fn ensure_loaded(custom: Option<&str>) -> Result<(), String> {
     if loaded.is_some() {
         return Ok(());
     }
-    let dir = locate(custom).ok_or("还没有语音识别运行库，请到 设置 → 语音 里下载语音组件")?;
+    let dir = locate(custom).ok_or("还没有语音识别运行库，请到 设置 → 语音与感知 → 录音与朗读 里下载语音组件")?;
     for f in REQUIRED {
         load(&dir.join(f))?;
     }

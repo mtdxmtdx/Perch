@@ -407,7 +407,7 @@ async fn wav_body(resp: reqwest::Response) -> Result<Vec<u8>, String> {
 
 /// OpenAI 兼容的 /audio/speech
 async fn cloud(cfg: &Config, text: &str) -> Result<Vec<u8>, String> {
-    let provider = cfg.provider(cfg.roles.tts.as_deref()).ok_or("还没有选语音合成用的模型（设置 → 模型 → 模型用途）")?;
+    let provider = cfg.provider(cfg.roles.tts.as_deref()).ok_or("还没有选语音合成用的模型（设置 → 对话与模型 → 模型用途）")?;
     let ep = Endpoint::from_provider(provider);
     let mut body = serde_json::json!({ "model": ep.model, "input": text, "response_format": "wav" });
     if let Some(v) = cfg.tts.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()) {

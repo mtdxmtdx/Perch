@@ -4,6 +4,7 @@
 use crate::awareness::capture::{self, CaptureFailure, Request, Scope};
 use crate::awareness::gate::WindowInfo;
 use crate::config::{Config, Persona};
+use crate::drafts::Draft;
 use crate::files::{self, AttachmentIn};
 use crate::llm::{self, ChatMessage, Endpoint, ImageUrl, Part};
 use crate::memory;
@@ -31,26 +32,149 @@ pub struct ChatRuntime {
     busy: AtomicBool,
     cancel: Arc<AtomicBool>,
     maintenance: AtomicBool,
-    approvals: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Decision>>>,
+    live: Mutex<Live>,
+    approvals: Mutex<HashMap<u64, PendingApproval>>,
     next_approval: AtomicU64,
 }
 
 #[derive(Serialize, Clone)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ChatEvent {
+    Begin { persona: String, name: String },
+    Finish { persona: String, error: Option<String> },
     User { persona: String, message: Message },
     Start { persona: String },
     Delta { persona: String, text: String },
     Done { persona: String, message: Message },
     /// 对话之外加进来的消息（桌宠主动说的话）
     Added { persona: String, message: Message },
-    Error { persona: String, error: String },
     /// 工具调用进度。status: running / ok / error / denied
     Tool { persona: String, id: String, title: String, status: String, detail: Option<String> },
 }
 
-fn emit(app: &AppHandle, ev: ChatEvent) {
-    let _ = app.emit("chat-event", ev);
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRequest {
+    id: u64,
+    persona: String,
+    name: String,
+    user_id: Option<i64>,
+    text: String,
+    tools: Vec<ChatEvent>,
+    #[serde(skip)]
+    sent: Option<Draft>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Failure {
+    user_id: Option<i64>,
+    error: String,
+    #[serde(skip)]
+    draft: Draft,
+}
+
+#[derive(Default)]
+struct Live {
+    seq: u64,
+    active: Option<ChatRequest>,
+    failures: HashMap<String, Failure>,
+}
+
+#[derive(Serialize)]
+pub struct Snapshot {
+    seq: u64,
+    active: Option<ChatRequest>,
+    failure: Option<Failure>,
+}
+
+impl ChatRuntime {
+    pub fn is_generating(&self, persona: &str) -> bool {
+        self.live.lock().unwrap().active.as_ref().is_some_and(|request| request.persona == persona)
+    }
+
+    pub fn forget_failure(&self, persona: &str) {
+        self.live.lock().unwrap().failures.remove(persona);
+    }
+
+    pub fn snapshot(&self, persona: &str) -> Snapshot {
+        let live = self.live.lock().unwrap();
+        Snapshot { seq: live.seq, active: live.active.clone(), failure: live.failures.get(persona).cloned() }
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Update {
+    seq: u64,
+    request_id: Option<u64>,
+    #[serde(flatten)]
+    event: ChatEvent,
+}
+
+impl Live {
+    fn update(&mut self, event: ChatEvent) -> Update {
+        self.seq += 1;
+        let request_id = self.active.as_ref().map(|run| run.id);
+        match &event {
+            ChatEvent::Begin { persona, .. } => { self.failures.remove(persona); }
+            ChatEvent::Finish { persona, error } => {
+                if let (Some(run), Some(error)) = (self.active.take(), error) {
+                    // 入库前失败时原稿仍在输入框，不再额外持有已移除的图片。
+                    let draft = if run.user_id.is_some() {
+                        run.sent.unwrap_or_default()
+                    } else {
+                        Draft::default()
+                    };
+                    self.failures.insert(persona.clone(), Failure { user_id: run.user_id, error: error.clone(), draft });
+                }
+            }
+            ChatEvent::Added { .. } => (),
+            _ => if let Some(run) = self.active.as_mut() {
+                match &event {
+                    ChatEvent::User { message, .. } => {
+                        run.user_id = Some(message.id);
+                        if run.sent.is_none() {
+                            run.sent = Some(Draft::from_text(message.display.clone()));
+                        }
+                    }
+                    ChatEvent::Delta { text, .. } => run.text.push_str(text),
+                    ChatEvent::Tool { id, .. } => {
+                        if let Some(line) = run.tools.iter_mut().find(|e| matches!(e, ChatEvent::Tool { id: key, .. } if key == id)) {
+                            *line = event.clone();
+                        } else {
+                            run.tools.push(event.clone());
+                        }
+                    }
+                    ChatEvent::Done { .. } => { run.text.clear(); run.tools.clear(); }
+                    _ => (),
+                }
+            },
+        }
+        Update { seq: self.seq, request_id, event }
+    }
+}
+
+fn emit(app: &AppHandle, event: ChatEvent) {
+    let state = app.state::<AppState>();
+    let mut live = state.chat.live.lock().unwrap();
+    if let (ChatEvent::User { persona, message }, Some(request)) = (&event, &live.active) {
+        if let Some(draft) = &request.sent {
+            state.drafts.clear_sent(app, persona, draft.version);
+        } else {
+            // 语音自动发送不消费手写草稿。只有消息入库后才通知界面已发送。
+            crate::voice::report_sent(app, persona, &message.display);
+        }
+    }
+    let _ = app.emit("chat-event", live.update(event));
+}
+
+#[tauri::command]
+pub fn chat_restore(app: AppHandle, persona: String, user_id: i64) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let live = state.chat.live.lock().unwrap();
+    let failure = live.failures.get(&persona).filter(|f| f.user_id == Some(user_id)).ok_or("这条消息已过期")?;
+    state.drafts.restore(&app, &persona, failure.draft.clone())
 }
 
 pub(crate) fn set_speech(app: &AppHandle, anim: Option<&'static str>, until: Option<Instant>) {
@@ -254,14 +378,29 @@ pub enum Decision {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-struct ApprovalRequest {
+pub struct ApprovalRequest {
+    persona: String,
+    request_id: u64,
     id: u64,
     tool: String,
     path: String,
     diff: String,
+    truncated: bool,
     added: usize,
     removed: usize,
     created: bool,
+}
+
+struct PendingApproval {
+    request: ApprovalRequest,
+    full_diff: String,
+    answer: tokio::sync::oneshot::Sender<Decision>,
+}
+
+#[tauri::command]
+pub fn approval_diff(app: AppHandle, id: u64) -> Result<String, String> {
+    app.state::<AppState>().chat.approvals.lock().unwrap().get(&id)
+        .map(|pending| pending.full_diff.clone()).ok_or_else(|| "该请求已处理或过期".into())
 }
 
 /// 弹出确认框（在聊天窗口里），等用户决定；超时、点停止都算拒绝
@@ -269,17 +408,25 @@ async fn ask_approval(app: &AppHandle, tool: &str, change: &tools::Change) -> De
     let state = app.state::<AppState>();
     let id = state.chat.next_approval.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    state.chat.approvals.lock().unwrap().insert(id, tx);
     let (added, removed) = change.stats();
+    let Some((persona, request_id)) = state.chat.live.lock().unwrap().active.as_ref().map(|run| (run.persona.clone(), run.id)) else {
+        return Decision::Deny;
+    };
+    let full_diff = change.full_diff();
+    let diff = tools::Change::preview_diff(&full_diff);
     let req = ApprovalRequest {
+        persona,
+        request_id,
         id,
         tool: tool.into(),
         path: tools::display(&change.path),
-        diff: change.diff(),
+        truncated: diff != full_diff,
+        diff,
         added,
         removed,
         created: change.old.is_none(),
     };
+    state.chat.approvals.lock().unwrap().insert(id, PendingApproval { request: req.clone(), full_diff, answer: tx });
     let _ = app.emit("tool-approval", req);
     let chat_focused = app
         .get_webview_window(windows::CHAT)
@@ -289,20 +436,34 @@ async fn ask_approval(app: &AppHandle, tool: &str, change: &tools::Change) -> De
         windows::open_bubble(app, "input");
     }
     set_speech(app, Some("attention"), None);
-    let decision = tokio::select! {
-        r = rx => r.unwrap_or(Decision::Deny),
-        _ = tokio::time::sleep(APPROVAL_TIMEOUT) => Decision::Deny,
-        _ = llm::wait_cancel(&state.chat.cancel) => Decision::Deny,
-    };
+    let decision = wait_for_approval(rx, &state.chat.cancel, APPROVAL_TIMEOUT).await;
     state.chat.approvals.lock().unwrap().remove(&id);
     let _ = app.emit("tool-approval-done", id);
     set_speech(app, Some("think"), None);
     decision
 }
 
+async fn wait_for_approval(
+    answer: tokio::sync::oneshot::Receiver<Decision>,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Decision {
+    tokio::select! {
+        biased;
+        _ = llm::wait_cancel(cancel) => Decision::Deny,
+        _ = tokio::time::sleep(timeout) => Decision::Deny,
+        result = answer => result.unwrap_or(Decision::Deny),
+    }
+}
+
+#[tauri::command]
+pub fn pending_approvals(app: AppHandle) -> Vec<ApprovalRequest> {
+    app.state::<AppState>().chat.approvals.lock().unwrap().values().map(|pending| pending.request.clone()).collect()
+}
+
 pub fn approve(app: &AppHandle, id: u64, decision: Decision) {
-    if let Some(tx) = app.state::<AppState>().chat.approvals.lock().unwrap().remove(&id) {
-        let _ = tx.send(decision);
+    if let Some(pending) = app.state::<AppState>().chat.approvals.lock().unwrap().remove(&id) {
+        let _ = pending.answer.send(decision);
     }
 }
 
@@ -593,18 +754,58 @@ pub fn is_busy(app: &AppHandle) -> bool {
     app.state::<AppState>().chat.busy.load(Ordering::SeqCst)
 }
 
-pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) -> Result<(), String> {
-    // 用户说新的话了：打断正在读的
-    crate::tts::stop();
+pub struct SendError {
+    pub message: String,
+    pub recorded: bool,
+}
+
+impl SendError {
+    fn unsent(message: &str) -> Self {
+        Self { message: message.into(), recorded: false }
+    }
+}
+
+/// 通过版本号从内存取出待发送草稿。语音自动发送不消费输入框的内容。
+pub async fn send(app: AppHandle, expected: String, version: Option<u64>, voice: String) -> Result<(), SendError> {
     let state = app.state::<AppState>();
     if state.chat.busy.swap(true, Ordering::SeqCst) {
-        return Err("上一条还没回完，稍等一下".into());
+        return Err(SendError::unsent("上一条还没回完，稍等一下"));
     }
     let _guard = BusyGuard(&state.chat.busy);
-    state.chat.cancel.store(false, Ordering::SeqCst);
-
-    let cfg: Config = state.config.lock().unwrap().clone();
+    let cfg = state.config.lock().unwrap().clone();
     let persona = cfg.active_persona();
+    if expected != persona.id {
+        return Err(SendError::unsent("当前角色已经切换，未发送"));
+    }
+    let sent = if let Some(version) = version {
+        let draft = state.drafts.get(&expected);
+        if draft.version != version {
+            return Err(SendError::unsent("草稿已更改，请核对后再发送"));
+        }
+        Some(draft)
+    } else { None };
+    let (text, attachments) = sent.as_ref().map(|d| (d.text.clone(), d.attachments())).unwrap_or((voice, vec![]));
+    state.chat.cancel.store(false, Ordering::SeqCst);
+    crate::tts::stop();
+    {
+        let mut live = state.chat.live.lock().unwrap();
+        live.active = Some(ChatRequest { id: live.seq + 1, persona: expected.clone(), name: persona.name.clone(), sent, ..Default::default() });
+    }
+    emit(&app, ChatEvent::Begin { persona: expected.clone(), name: persona.name.clone() });
+    let result = run_turn(app.clone(), cfg, persona, text, attachments)
+        .await
+        .map_err(|message| {
+            let live = state.chat.live.lock().unwrap();
+            let recorded = live.active.as_ref().is_some_and(|request| request.user_id.is_some());
+            SendError { message, recorded }
+        });
+    let error = result.as_ref().err().map(|failure| failure.message.clone());
+    emit(&app, ChatEvent::Finish { persona: expected, error });
+    result
+}
+
+async fn run_turn(app: AppHandle, cfg: Config, persona: Persona, text: String, attachments: Vec<AttachmentIn>) -> Result<(), String> {
+    let state = app.state::<AppState>();
     if text.trim().is_empty() && attachments.is_empty() {
         return Err("说点什么吧".into());
     }
@@ -614,12 +815,15 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
         }
     }
     if let Some(prompt) = text.trim().strip_prefix("/draw") {
+        if !attachments.is_empty() {
+            return Err("/draw 只接受文字描述，请先移除附件。草稿已保留。".into());
+        }
         return draw(&app, &cfg, &persona, &text, prompt.trim()).await;
     }
     let Some(provider) = cfg.chat_provider(&persona).cloned() else {
         // 在气泡里弹出接模型的卡片
         crate::onboarding::request(&app, "input");
-        return Err("还没有配置对话模型，请在气泡或「设置 → 模型」中连接服务商。".into());
+        return Err("还没有配置对话模型，请在气泡或「设置 → 对话与模型」中连接服务商。".into());
     };
 
     let acp = if provider.is_acp() {
@@ -627,10 +831,18 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
     } else {
         None
     };
+    let mut unsent_images = files::UnsentImages::default();
     let mut metas = Vec::new();
     let mut blocks = Vec::new();
     for a in attachments {
-        let p = files::process(a, cfg.chat.file_chars)?;
+        let label = match &a {
+            AttachmentIn::Path { path } => path.rsplit(['/', '\\']).next().unwrap_or(path).to_string(),
+            AttachmentIn::ImageData { name, .. } => name.clone(),
+        };
+        let p = files::process(a, cfg.chat.file_chars).map_err(|error| {
+            if error.contains(&label) { error } else { format!("{label}：{error}") }
+        })?;
+        unsent_images.track(&p.meta);
         metas.push(p.meta);
         blocks.extend(p.text_block);
     }
@@ -654,18 +866,25 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
         }
     }
 
+    if state.chat.cancel.load(Ordering::SeqCst) {
+        set_speech(&app, None, None);
+        return Err("已停止".into());
+    }
     let llm_text = compose_llm_text(&text, &blocks, &metas);
     let user_msg = state
         .store
         .insert_message(&persona.id, "user", &text, &llm_text, &metas)
         .map_err(|e| e.to_string())?;
+    unsent_images.commit();
     emit(&app, ChatEvent::User { persona: persona.id.clone(), message: user_msg });
 
     let now = crate::store::now_secs();
     let relation_note = cfg.chat.relationship.then(|| {
         let mut r = state.store.relation(&persona.id);
         r.on_user_message(now);
-        let _ = state.store.set_relation(&persona.id, &r);
+        if state.store.set_relation(&persona.id, &r).is_ok() {
+            let _ = app.emit("relation-changed", &persona.id);
+        }
         r.note(now)
     });
     if let Some(prepared) = acp {
@@ -691,7 +910,6 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
             Ok(reply) => reply,
             Err(error) => {
                 set_speech(&app, None, None);
-                emit(&app, ChatEvent::Error { persona: persona.id.clone(), error: error.clone() });
                 return Err(error);
             }
         };
@@ -883,13 +1101,11 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
 
     if let Err(e) = outcome {
         set_speech(&app, None, None);
-        emit(&app, ChatEvent::Error { persona: persona.id.clone(), error: e.clone() });
         return Err(e);
     }
     if final_text.trim().is_empty() && turn.images.is_empty() && turn.log.is_empty() {
         set_speech(&app, None, None);
         let error = if cancel.load(Ordering::SeqCst) { "已停止".to_string() } else { "模型没有返回内容".to_string() };
-        emit(&app, ChatEvent::Error { persona: persona.id.clone(), error: error.clone() });
         return Err(error);
     }
 
@@ -921,7 +1137,7 @@ fn run_command(app: &AppHandle, cfg: &Config, persona: &Persona, text: &str, cmd
     use relation::Command;
     let state = app.state::<AppState>();
     let now = crate::store::now_secs();
-    let off = "关系数值已在设置里关闭，可以在「设置 → 参数」里打开。";
+    let off = "关系数值已在设置里关闭，可以在「设置 → 对话与模型 → 对话参数」里打开。";
     let reply = match cmd {
         Command::Help => relation::HELP.to_string(),
         Command::Unknown => format!("没认出这个命令。\n{}", relation::HELP),
@@ -932,7 +1148,7 @@ fn run_command(app: &AppHandle, cfg: &Config, persona: &Persona, text: &str, cmd
             let mut r = state.store.relation(&persona.id);
             relation::set_field(&mut r, field, value, now);
             state.store.set_relation(&persona.id, &r).map_err(|e| e.to_string())?;
-            let _ = app.emit("relation-changed", ());
+            let _ = app.emit("relation-changed", &persona.id);
             format!("{}已设为 {:.0}。", relation::field_label(field), value)
         }
         Command::Remember(content) => {
@@ -993,14 +1209,17 @@ async fn draw(app: &AppHandle, cfg: &Config, persona: &Persona, text: &str, prom
         }
         Err(e) => {
             set_speech(app, None, None);
-            emit(app, ChatEvent::Error { persona: persona.id.clone(), error: e.clone() });
             Err(e)
         }
     }
 }
 
-pub fn cancel(app: &AppHandle) {
-    app.state::<AppState>().chat.cancel.store(true, Ordering::SeqCst);
+pub fn cancel(app: &AppHandle, persona: &str, request_id: u64) {
+    let state = app.state::<AppState>();
+    let live = state.chat.live.lock().unwrap();
+    if live.active.as_ref().is_some_and(|r| r.id == request_id && r.persona == persona) {
+        state.chat.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 /// 选出要并入总结的最早一段：保留大约一半预算的最近消息，且切在助手回复之后
@@ -1087,7 +1306,7 @@ async fn update_relation(app: &AppHandle, state: &AppState, ep: &Endpoint, perso
     r = state.store.relation(&persona.id);
     r.apply(&d, now);
     state.store.set_relation(&persona.id, &r).map_err(|e| e.to_string())?;
-    let _ = app.emit("relation-changed", ());
+    let _ = app.emit("relation-changed", &persona.id);
     Ok(())
 }
 
@@ -1129,6 +1348,44 @@ mod tests {
 
     fn image(desc: Option<&str>) -> AttachmentMeta {
         AttachmentMeta { kind: "image".into(), name: "a.png".into(), file: Some("missing.png".into()), desc: desc.map(Into::into), note: None, call: None }
+    }
+
+    #[tokio::test]
+    async fn timeout_and_cancel_always_deny_the_pending_change() {
+        assert_eq!(APPROVAL_TIMEOUT, Duration::from_secs(300));
+        let cancel = AtomicBool::new(false);
+        let (answer, pending) = tokio::sync::oneshot::channel();
+        let decision = wait_for_approval(pending, &cancel, Duration::from_millis(5)).await;
+        assert_eq!(decision, Decision::Deny);
+        assert!(answer.send(Decision::AllowTurn).is_err());
+
+        let (answer, pending) = tokio::sync::oneshot::channel();
+        answer.send(Decision::Allow).unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(wait_for_approval(pending, &cancel, APPROVAL_TIMEOUT).await, Decision::Deny);
+    }
+
+    #[test]
+    fn live_snapshot_tracks_one_turn_and_recovers_only_the_original_persona() {
+        let runtime = ChatRuntime::default();
+        let mut live = runtime.live.lock().unwrap();
+        live.active = Some(ChatRequest { id: 9, persona: "p".into(), ..Default::default() });
+        let event = live.update(ChatEvent::User { persona: "p".into(), message: msg(42, "user", "hello", vec![]) });
+        assert_eq!(event.request_id, Some(9));
+        live.update(ChatEvent::Delta { persona: "p".into(), text: "part".into() });
+        for status in ["running", "ok"] {
+            live.update(ChatEvent::Tool { persona: "p".into(), id: "t1".into(), title: "read".into(), status: status.into(), detail: None });
+        }
+        drop(live);
+        let active = runtime.snapshot("p").active.unwrap();
+        assert_eq!(active.text, "part");
+        assert_eq!(active.tools.len(), 1);
+        runtime.live.lock().unwrap().update(ChatEvent::Finish { persona: "p".into(), error: Some("offline".into()) });
+        assert!(runtime.snapshot("p").active.is_none());
+        assert!(runtime.snapshot("other").failure.is_none());
+        let failure = runtime.snapshot("p").failure.unwrap();
+        assert_eq!(failure.user_id, Some(42));
+        assert_eq!(failure.draft.text, "hello");
     }
 
     #[test]

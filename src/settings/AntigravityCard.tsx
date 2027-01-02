@@ -110,13 +110,15 @@ export function AntigravityCard({ provider, isMain, setMain, update, remove }: P
           {(!catalog || !provider.model) && <option value={provider.model} disabled>{provider.model || "请先刷新模型"}</option>}
           {catalog?.models.map((m) => <option key={m.value} value={m.value}>{m.name}</option>)}
         </select>
+        <label>模型可用性</label>
+        <span className="small muted">{catalog ? (catalog.models.some(m => m.value === provider.model) ? "当前模型可用" : "请选择可用模型") : "尚未检查，刷新模型后显示"}</span>
         <label>推理强度</label>
         <select disabled={disabled || !catalog?.efforts.length} value={provider.reasoning_effort} onChange={(e) => update({ reasoning_effort: e.target.value })}>
           {!catalog?.efforts.length && <option value={provider.reasoning_effort}>{provider.reasoning_effort || "跟随 CLI"}</option>}
           {catalog?.efforts.map((m) => <option key={m.value} value={m.value}>{m.name}</option>)}
         </select>
       </div>
-      {!provider.model && <p className="small">先刷新模型，再设为主对话或在「人格」中单独指定。保存后生效。</p>}
+      {!provider.model && <p className="small">先刷新模型，再设为主对话或在「角色详情」中单独指定。保存后生效。</p>}
       <p className="small muted">仅用于你主动发起的对话，使用当前账号额度。每个人格有独立的本地会话，云端留存由服务商决定。记忆提取和主动陪伴等需要另选辅助模型。</p>
       <div className="card-actions">
         {busy ? <span>处理中…</span> : error ? <span className="error">{error}</span> : message && <span className="ok">{message}</span>}

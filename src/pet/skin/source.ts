@@ -29,8 +29,8 @@ export const PLACEHOLDER_SOURCE: SkinSource = {
   readFile: () => Promise.reject(new Error("占位形象没有文件")),
 };
 
-export async function loadSkinSource(): Promise<SkinSource> {
-  const info = await invoke<SkinInfo | null>("skin_info");
+export async function loadSkinSource(preview?: string): Promise<SkinSource> {
+  const info = await invoke<SkinInfo | null>("skin_info", { preview });
   if (!info) return PLACEHOLDER_SOURCE;
-  return { info, readFile: (path) => invoke<ArrayBuffer>("skin_file", { path }) };
+  return { info, readFile: (path) => invoke<ArrayBuffer>("skin_file", { path, preview }) };
 }
