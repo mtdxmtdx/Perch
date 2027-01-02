@@ -4,6 +4,7 @@ import type { Provider } from "./api";
 
 export interface Preset {
   label: string;
+  kind?: Provider["kind"];
   base_url: string;
   model: string;
   style: string;
@@ -65,11 +66,22 @@ export const PRESETS: Preset[] = [
   { label: "向量模型：OpenAI text-embedding-3-small", base_url: "https://api.openai.com/v1", model: "text-embedding-3-small", style: "openai", embedding: true },
   { label: "语音合成：硅基流动 CosyVoice2", base_url: "https://api.siliconflow.cn/v1", model: "FunAudioLLM/CosyVoice2-0.5B", style: "openai", tts: true },
   { label: "语音合成：OpenAI gpt-4o-mini-tts", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini-tts", style: "openai", tts: true },
+  {
+    label: "Antigravity CLI",
+    kind: "antigravity",
+    base_url: "",
+    model: "",
+    style: "",
+    vision: true,
+    hint: "使用本机已登录的 agy 和默认模型。对话保存在 Perch 专属目录，使用当前账号额度。",
+  },
   { label: "自定义", base_url: "https://", model: "", style: "openai" },
 ];
 
-/** 新用户引导里能选的：能聊天、地址和模型名都填好了的 */
-export const CHAT_PRESETS = PRESETS.filter((p) => !p.embedding && !p.tts && p.model);
+/** Antigravity 的模型列表和默认选项由本机 CLI 返回。 */
+export const CHAT_PRESETS = PRESETS.filter(
+  (p) => p.kind === "antigravity" || (!p.embedding && !p.tts && p.model),
+);
 
 /** 云端朗读的音色建议（按模型名开头匹配）。以服务商文档为准，也可以自己填 */
 export const TTS_VOICES: [string, string[]][] = [
@@ -82,10 +94,12 @@ export function providerFrom(p: Preset, id: string): Provider {
   return {
     id,
     name: p.label,
+    kind: p.kind ?? "openai_compatible",
+    cli_path: "",
     base_url: p.base_url,
     model: p.model,
     supports_vision: !!p.vision,
-    supports_tools: true,
+    supports_tools: p.kind !== "antigravity",
     reasoning_effort: "",
     reasoning_style: p.style,
   };

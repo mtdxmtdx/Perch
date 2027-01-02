@@ -619,9 +619,14 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
     let Some(provider) = cfg.chat_provider(&persona).cloned() else {
         // 在气泡里弹出接模型的卡片
         crate::onboarding::request(&app, "input");
-        return Err("还没有配置对话模型：在气泡里选一家服务商、填上 API Key 就能聊了（也可以在 设置 → 模型 里添加）".into());
+        return Err("还没有配置对话模型，请在气泡或「设置 → 模型」中连接服务商。".into());
     };
 
+    let acp = if provider.is_acp() {
+        Some(crate::antigravity::prepare_chat(&provider).await?)
+    } else {
+        None
+    };
     let mut metas = Vec::new();
     let mut blocks = Vec::new();
     for a in attachments {
@@ -631,7 +636,7 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
     }
 
     let has_images = metas.iter().any(|m| m.kind == "image");
-    if has_images && !provider.supports_vision {
+    if has_images && !provider.is_acp() && !provider.supports_vision {
         let vision = cfg
             .provider(cfg.roles.vision.as_deref())
             .ok_or("当前对话模型不支持图片，请在设置里配置一个视觉模型")?;
@@ -663,6 +668,46 @@ pub async fn send(app: AppHandle, text: String, attachments: Vec<AttachmentIn>) 
         let _ = state.store.set_relation(&persona.id, &r);
         r.note(now)
     });
+    if let Some(prepared) = acp {
+        // ACP 是独立的对话客户端。既不重放历史，也不进入 OpenAI 的工具调用循环。
+        set_speech(&app, Some("think"), None);
+        emit(&app, ChatEvent::Start { persona: persona.id.clone() });
+        let mut reader = if crate::speak::pet_hidden(&app) { None } else { crate::tts::ReplyReader::start(&app) };
+        let mut started = false;
+        let result = crate::antigravity::chat(
+            prepared, &state.store, &persona, &llm_text, &metas, &state.chat.cancel,
+            |delta| {
+                if !started {
+                    set_speech(&app, Some("talk"), None);
+                    started = true;
+                }
+                if let Some(r) = reader.as_mut() {
+                    r.push(delta);
+                }
+                emit(&app, ChatEvent::Delta { persona: persona.id.clone(), text: delta.to_owned() });
+            },
+        ).await;
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                set_speech(&app, None, None);
+                emit(&app, ChatEvent::Error { persona: persona.id.clone(), error: error.clone() });
+                return Err(error);
+            }
+        };
+        let message = state.store.insert_message(&persona.id, "assistant", &reply, &reply, &[])
+            .map_err(|e| e.to_string())?;
+        match reader {
+            Some(r) => r.finish(),
+            None => crate::speak::reply_finished(&app, &reply),
+        }
+        emit(&app, ChatEvent::Done { persona: persona.id.clone(), message });
+        set_speech(&app, Some("talk"), Some(Instant::now() + TALK_LINGER));
+        if cfg.aux_provider(&persona).is_some() {
+            spawn_maintenance(app.clone(), persona);
+        }
+        return Ok(());
+    }
     let history = state.store.unsummarized(&persona.id).map_err(|e| e.to_string())?;
     let recall = memory::Recall::from_config(&cfg);
     let memory_block = memory::prompt_block(&memory::recall(&state.store, recall.as_ref(), &memory::query_text(&history)).await);

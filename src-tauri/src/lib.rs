@@ -1,4 +1,5 @@
 pub mod agents;
+mod antigravity;
 mod awareness;
 mod autostart;
 mod chat;
@@ -138,7 +139,7 @@ pub fn run() {
     let cfg = config::load();
     clock::set(cfg.timezone.as_deref());
     logfile::init();
-    config::migrate_legacy_keys(&cfg.providers.iter().map(|p| p.id.clone()).collect::<Vec<_>>());
+    config::migrate_legacy_keys(&cfg.providers.iter().filter(|p| !p.is_acp()).map(|p| p.id.clone()).collect::<Vec<_>>());
     let shared: SharedState = Arc::new(Mutex::new(Shared {
         work_mode: cfg.work_mode,
         hide_on_fullscreen: cfg.hide_on_fullscreen,
@@ -197,6 +198,9 @@ pub fn run() {
             commands::settings_save,
             commands::provider_set_key,
             commands::provider_test,
+            antigravity::antigravity_status,
+            antigravity::antigravity_models,
+            antigravity::antigravity_clear,
             commands::persona_activate,
             commands::chat_history,
             commands::chat_send,

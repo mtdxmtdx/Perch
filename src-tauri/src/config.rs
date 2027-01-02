@@ -368,10 +368,20 @@ impl Default for ImageParams {
     }
 }
 
-/// 一个 OpenAI 兼容的模型接入点
+/// 老配置没有 kind，仍按原来的 OpenAI 兼容接口处理。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    #[default]
+    OpenaiCompatible,
+    Antigravity,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Provider {
+    pub kind: ProviderKind,
+    pub cli_path: String,
     pub id: String,
     pub name: String,
     /// 例如 https://api.deepseek.com/v1（不含 /chat/completions）
@@ -386,6 +396,10 @@ pub struct Provider {
 }
 
 impl Provider {
+    pub fn is_acp(&self) -> bool {
+        self.kind == ProviderKind::Antigravity
+    }
+
     /// 记录"这个模型不接受推理参数"的 key；改了模型名或参数格式就会重新尝试
     pub fn reasoning_flag_key(&self) -> String {
         format!("reasoning_unsupported:{}:{}:{}", self.id, self.model, self.reasoning_style)
@@ -397,6 +411,8 @@ impl Default for Provider {
         Self {
             id: String::new(),
             name: String::new(),
+            kind: ProviderKind::default(),
+            cli_path: String::new(),
             base_url: String::new(),
             model: String::new(),
             supports_vision: false,
@@ -588,7 +604,12 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 后台任务只能取到 HTTP 服务，即使手工编辑配置也不允许回退到 ACP。
     pub fn provider(&self, id: Option<&str>) -> Option<&Provider> {
+        self.any_provider(id).filter(|p| !p.is_acp())
+    }
+
+    fn any_provider(&self, id: Option<&str>) -> Option<&Provider> {
         let id = id?;
         self.providers.iter().find(|p| p.id == id)
     }
@@ -604,13 +625,13 @@ impl Config {
 
     /// 主对话 provider：人格覆盖 > 用途配置
     pub fn chat_provider(&self, persona: &Persona) -> Option<&Provider> {
-        self.provider(persona.provider.as_deref())
-            .or_else(|| self.provider(self.roles.chat.as_deref()))
+        self.any_provider(persona.provider.as_deref())
+            .or_else(|| self.any_provider(self.roles.chat.as_deref()))
     }
 
     pub fn aux_provider(&self, persona: &Persona) -> Option<&Provider> {
         self.provider(self.roles.aux.as_deref())
-            .or_else(|| self.chat_provider(persona))
+            .or_else(|| self.chat_provider(persona).filter(|p| !p.is_acp()))
     }
 
     /// 保证至少有一个人格，且 active_persona 有效

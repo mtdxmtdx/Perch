@@ -22,7 +22,7 @@ dirs = "6"
 fastrand = "2"
 log = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "http2"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
 futures-util = "0.3"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 keyring = { version = "3", features = ["windows-native"] }
@@ -50,6 +50,13 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tauri-plugin-notification = "2"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
 windows-capture = "1.5.0"
 windows = { version = "0.61", features = [
   "Win32_Foundation",

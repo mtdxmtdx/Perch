@@ -75,7 +75,7 @@ pub fn settings_get(state: State<AppState>) -> SettingsView {
             .providers
             .into_iter()
             .map(|p| ProviderView {
-                has_key: config::get_api_key(&p.id).is_some(),
+                has_key: !p.is_acp() && config::get_api_key(&p.id).is_some(),
                 reasoning_ignored: !p.reasoning_effort.is_empty() && state.store.get_state(&p.reasoning_flag_key()).is_some(),
                 provider: p,
             })
@@ -104,6 +104,18 @@ fn validate(s: &SettingsIn) -> Result<(), String> {
     for p in &s.providers {
         if p.id.trim().is_empty() || !ids.insert(p.id.as_str()) {
             return Err(format!("模型 \"{}\" 的 id 为空或重复", p.name));
+        }
+        if p.is_acp() {
+            let roles = &s.roles;
+            let assigned = |id: &Option<String>| id.as_ref() == Some(&p.id);
+            if [&roles.aux, &roles.vision, &roles.image, &roles.embedding, &roles.tts].into_iter().any(assigned) {
+                return Err("Antigravity 仅支持用户主动对话".into());
+            }
+            let used_in_chat = assigned(&roles.chat) || s.personas.iter().any(|a| assigned(&a.provider));
+            if used_in_chat && p.model.trim().is_empty() {
+                return Err("请先刷新并选择 Antigravity 模型".into());
+            }
+            continue;
         }
         if !p.base_url.starts_with("http://") && !p.base_url.starts_with("https://") {
             return Err(format!("模型 \"{}\" 的接口地址要以 http:// 或 https:// 开头", p.name));
@@ -137,7 +149,7 @@ pub fn settings_save(app: AppHandle, state: State<AppState>, settings: SettingsI
         let removed = cfg
             .providers
             .iter()
-            .filter(|old| !settings.providers.iter().any(|p| p.id == old.id))
+            .filter(|old| !old.is_acp() && !settings.providers.iter().any(|p| p.id == old.id))
             .map(|p| p.id.clone())
             .collect();
         let old_skin = cfg.skin.clone();
@@ -204,6 +216,9 @@ pub async fn provider_test(
     image_only: Option<bool>,
     embedding_only: Option<bool>,
 ) -> Result<String, String> {
+    if provider.is_acp() {
+        return crate::antigravity::test_connection(provider).await;
+    }
     let mut ep = Endpoint::from_provider(&provider);
     if let Some(k) = key.filter(|k| !k.trim().is_empty()) {
         ep.api_key = Some(k.trim().to_string());
@@ -277,6 +292,7 @@ pub fn tool_approve(app: AppHandle, id: u64, decision: chat::Decision) {
 
 #[tauri::command]
 pub fn chat_clear(app: AppHandle, state: State<AppState>, persona: String) -> Result<(), String> {
+    let _guard = crate::antigravity::lock()?;
     state.store.clear_persona(&persona).map_err(|e| e.to_string())?;
     let _ = app.emit("chat-cleared", persona);
     Ok(())
