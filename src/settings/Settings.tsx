@@ -34,6 +34,7 @@ import {
 import { SessionList, useSessions } from "../shared/Sessions";
 import { PRESETS, TTS_VOICES, providerFrom } from "../shared/presets";
 import { shiftTime, zoneShift } from "../shared/timezone";
+import { AntigravityCard } from "./AntigravityCard";
 import "./settings.css";
 
 interface Draft {
@@ -183,6 +184,10 @@ export function Settings() {
 
 type TabProps = { draft: Draft; update: (fn: (d: Draft) => Draft) => void };
 
+function chatOptions(draft: Draft) {
+  return draft.providers.filter((p) => p.kind !== "antigravity" || p.model.trim() !== "");
+}
+
 function ProviderSelect({ value, onChange, providers, emptyLabel }: { value: string | null; onChange: (v: string | null) => void; providers: Provider[]; emptyLabel: string }) {
   return (
     <select value={value ?? ""} onChange={(e) => onChange(e.target.value || null)}>
@@ -204,6 +209,7 @@ function ModelsTab({
   hasKey,
   reasoningIgnored,
 }: TabProps & { keys: Record<string, string>; setKeys: (k: Record<string, string>) => void; hasKey: Record<string, boolean>; reasoningIgnored: Record<string, boolean> }) {
+  const httpProviders = draft.providers.filter((p) => p.kind !== "antigravity");
   const [tests, setTests] = useState<Record<string, { ok: boolean; text: string } | "running">>({});
 
   const setProvider = (id: string, patch: Partial<Provider>) =>
@@ -212,9 +218,13 @@ function ModelsTab({
   const add = (presetIdx: number) => {
     const pr = PRESETS[presetIdx];
     const p: Provider = providerFrom(pr, newId());
-    // 向量模型填进"向量"用途（还没选的话），对话模型填进"主对话"
+    // CLI 需要先从本机获取模型，再由用户选择用途。
     const role = pr.embedding ? "embedding" : pr.tts ? "tts" : "chat";
-    update((d) => ({ ...d, providers: [...d.providers, p], roles: d.roles[role] ? d.roles : { ...d.roles, [role]: p.id } }));
+    update((d) => ({
+      ...d,
+      providers: [...d.providers, p],
+      roles: p.kind === "antigravity" || d.roles[role] ? d.roles : { ...d.roles, [role]: p.id },
+    }));
   };
 
   const remove = (id: string) =>
@@ -251,17 +261,17 @@ function ModelsTab({
         <h3>模型用途</h3>
         <div className="grid2">
           <label>主对话</label>
-          <ProviderSelect value={draft.roles.chat} providers={draft.providers} emptyLabel="（未选择）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, chat: v } }))} />
+          <ProviderSelect value={draft.roles.chat} providers={chatOptions(draft)} emptyLabel="（未选择）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, chat: v } }))} />
           <label>视觉（主模型不能看图时用它转述图片）</label>
-          <ProviderSelect value={draft.roles.vision} providers={draft.providers} emptyLabel="（不使用）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, vision: v } }))} />
+          <ProviderSelect value={draft.roles.vision} providers={httpProviders} emptyLabel="（不使用）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, vision: v } }))} />
           <label>辅助（记忆提取、总结；可选更便宜的模型）</label>
-          <ProviderSelect value={draft.roles.aux} providers={draft.providers} emptyLabel="（与主对话相同）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, aux: v } }))} />
+          <ProviderSelect value={draft.roles.aux} providers={httpProviders} emptyLabel="（跟随主对话；Antigravity 除外）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, aux: v } }))} />
           <label>生图（OpenAI 兼容的 /images/generations）</label>
-          <ProviderSelect value={draft.roles.image} providers={draft.providers} emptyLabel="（不使用）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, image: v } }))} />
+          <ProviderSelect value={draft.roles.image} providers={httpProviders} emptyLabel="（不使用）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, image: v } }))} />
           <label>向量（OpenAI 兼容的 /embeddings；配了就只把相关的记忆放进提示词）</label>
-          <ProviderSelect value={draft.roles.embedding} providers={draft.providers} emptyLabel="（不使用，记忆全部放进提示词）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, embedding: v } }))} />
+          <ProviderSelect value={draft.roles.embedding} providers={httpProviders} emptyLabel="（不使用，记忆全部放进提示词）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, embedding: v } }))} />
           <label>语音合成（OpenAI 兼容的 /audio/speech；朗读引擎选「云端」时用，在 设置 → 语音 里开启）</label>
-          <ProviderSelect value={draft.roles.tts} providers={draft.providers} emptyLabel="（不使用）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, tts: v } }))} />
+          <ProviderSelect value={draft.roles.tts} providers={httpProviders} emptyLabel="（不使用）" onChange={(v) => update((d) => ({ ...d, roles: { ...d.roles, tts: v } }))} />
         </div>
       </section>
 
@@ -277,9 +287,21 @@ function ModelsTab({
             ))}
           </select>
         </div>
-        {draft.providers.length === 0 && <p className="muted">还没有模型。从右上角选一个厂商添加，填好 API Key 后保存。</p>}
+        {draft.providers.length === 0 && <p className="muted">还没有模型。从右上角添加服务商，按提示配置后保存。</p>}
         <p className="muted small">预设里的模型名只是示例，请以厂商文档为准。API Key 保存在 Windows 凭据管理器里，不会写进配置文件。</p>
         {draft.providers.map((p) => {
+          if (p.kind === "antigravity") {
+            return (
+              <AntigravityCard
+                key={p.id}
+                provider={p}
+                isMain={draft.roles.chat === p.id}
+                setMain={() => update((d) => ({ ...d, roles: { ...d.roles, chat: p.id } }))}
+                update={(patch) => setProvider(p.id, patch)}
+                remove={() => remove(p.id)}
+              />
+            );
+          }
           const t = tests[p.id];
           return (
             <div className="card" key={p.id}>
@@ -410,7 +432,7 @@ function PersonasTab({ draft, update, skins, onSkinImported }: TabProps & { skin
           <label>名称</label>
           <input value={p.name} onChange={(e) => set({ name: e.target.value })} />
           <label>主对话模型</label>
-          <ProviderSelect value={p.provider} providers={draft.providers} emptyLabel="（跟随「模型用途」）" onChange={(v) => set({ provider: v })} />
+          <ProviderSelect value={p.provider} providers={chatOptions(draft)} emptyLabel="（跟随「模型用途」）" onChange={(v) => set({ provider: v })} />
           <label>温度</label>
           <input
             type="number"

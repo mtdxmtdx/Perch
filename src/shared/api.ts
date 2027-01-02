@@ -2,7 +2,22 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+export interface AntigravityStatus {
+  path: string;
+  verified: boolean;
+  message: string;
+}
+
+export interface AntigravityModels {
+  models: { value: string; name: string }[];
+  efforts: { value: string; name: string }[];
+  model: string;
+  effort: string;
+}
+
 export interface Provider {
+  kind: "openai_compatible" | "antigravity";
+  cli_path: string;
   id: string;
   name: string;
   base_url: string;
@@ -407,6 +422,9 @@ export const api = {
   settingsGet: () => invoke<SettingsView>("settings_get"),
   settingsSave: (settings: SettingsIn) => invoke<void>("settings_save", { settings }),
   providerSetKey: (id: string, key: string) => invoke<void>("provider_set_key", { id, key }),
+  antigravityStatus: (provider: Provider) => invoke<AntigravityStatus>("antigravity_status", { provider }),
+  antigravityModels: (provider: Provider) => invoke<AntigravityModels>("antigravity_models", { provider }),
+  antigravityClear: () => invoke<void>("antigravity_clear"),
   providerTest: (provider: Provider, key?: string, imageOnly?: boolean, embeddingOnly?: boolean) =>
     invoke<string>("provider_test", { provider, key, imageOnly, embeddingOnly }),
   personaActivate: (id: string) => invoke<void>("persona_activate", { id }),

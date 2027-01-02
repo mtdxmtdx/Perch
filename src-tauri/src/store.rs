@@ -252,6 +252,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM messages WHERE persona = ?1", params![persona])?;
         conn.execute("DELETE FROM summaries WHERE persona = ?1", params![persona])?;
+        conn.execute("DELETE FROM state WHERE key = ?1", params![format!("acp:{persona}")])?;
         Ok(())
     }
 
@@ -382,6 +383,11 @@ impl Store {
         conn.query_row("SELECT MAX(created_at) FROM messages WHERE role = 'user'", [], |r| r.get::<_, Option<i64>>(0))
             .ok()
             .flatten()
+    }
+
+    pub fn clear_acp_sessions(&self) -> rusqlite::Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM state WHERE key GLOB 'acp:*'", [])?;
+        Ok(())
     }
 
     pub fn delete_state(&self, key: &str) {

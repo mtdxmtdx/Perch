@@ -1,4 +1,4 @@
-//! 新用户引导：还没配对话模型时，在气泡里请用户选一家服务商、粘贴 API Key，测试通过就保存。
+//! 新用户引导：选定服务商并测试连接后，再保存主对话模型。
 //! 第一次启动问一次（选了"以后再说"就不再主动问）；之后聊天时发现没有模型，会再弹出来。
 
 use crate::config::{self, Config, Provider};
@@ -76,21 +76,26 @@ pub fn dismiss(app: &AppHandle) {
     mark_done(app);
 }
 
-/// 测试连接，通过后加进模型列表、设为主对话、Key 存进凭据管理器。返回测试结果的说明
+/// 只有 HTTP 服务使用凭据管理器。CLI 的账号和模型由 agy 自己管理。
 pub async fn save(app: &AppHandle, mut provider: Provider, key: String) -> Result<String, String> {
-    let key = key.trim().to_string();
-    if key.is_empty() {
-        return Err("先把 API Key 粘贴进来".into());
-    }
-    if provider.base_url.trim().is_empty() || provider.model.trim().is_empty() {
-        return Err("服务商的地址或模型名是空的".into());
-    }
-    let mut ep = Endpoint::from_provider(&provider);
-    ep.api_key = Some(key.clone());
-    let msg = llm::test_connection(&ep, true).await?;
-
     provider.id = new_id();
-    config::set_api_key(&provider.id, &key)?;
+    let msg = if provider.is_acp() {
+        crate::antigravity::connect_default(&mut provider).await?;
+        format!("已连接 Antigravity CLI，当前模型为 {}", provider.model)
+    } else {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err("先把 API Key 粘贴进来".into());
+        }
+        if provider.base_url.trim().is_empty() || provider.model.trim().is_empty() {
+            return Err("服务商的地址或模型名是空的".into());
+        }
+        let mut ep = Endpoint::from_provider(&provider);
+        ep.api_key = Some(key.to_owned());
+        let result = llm::test_connection(&ep, true).await?;
+        config::set_api_key(&provider.id, key)?;
+        result
+    };
     {
         let state = app.state::<AppState>();
         let mut cfg = state.config.lock().unwrap();
